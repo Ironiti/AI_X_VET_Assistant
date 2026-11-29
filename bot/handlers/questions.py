@@ -1,3 +1,4 @@
+from bot.handlers.answer_deadlines import answer_deadline
 from aiogram import Router, F
 from aiogram.types import (
     Message,
@@ -2880,6 +2881,20 @@ async def handle_general_question(
             await safe_cancel_animation(animation_task)
             await safe_delete_message(loading_msg)
             await safe_delete_message(gif_msg)
+            if deadline_override := answer_deadline(question_text):
+                await message.answer(deadline_override, parse_mode=None)
+                try:
+                    await state.update_data(last_question=question_text, last_bot_response=deadline_override)
+                except Exception:
+                    logger.exception('[DEADLINES] Could not update general answer state')
+                try:
+                    await db.log_request_metric(
+                        user_id=user_id, request_type='general', query_text=question_text[:500],
+                        response_time=time.time() - start_time, success=True, has_answer=True,
+                    )
+                except Exception:
+                    logger.exception('[DEADLINES] Could not log general answer metric')
+                return
             
             # Логируем поиск без релевантной информации (бот корректно отработал)
             response_time = time.time() - start_time
@@ -3018,6 +3033,8 @@ async def handle_general_question(
             return
 
         answer = response.generations[0][0].text.strip()
+        if deadline_override := answer_deadline(question_text, answer, context_codes=all_test_codes):
+            answer = html.escape(deadline_override, quote=False)
         
         # 7. Проверка качества ответа
         if await _is_unhelpful_answer(answer, question_text):
