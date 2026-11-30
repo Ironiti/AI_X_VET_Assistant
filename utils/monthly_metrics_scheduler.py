@@ -7,9 +7,11 @@ from datetime import datetime, timedelta
 from calendar import monthrange
 import os
 
+from src.database.feature_usage import FEATURE_USAGE_COLUMNS, FeatureUsageTracker
 from utils.metrics_exporter import MetricsExporter
 from utils.email_sender import send_monthly_metrics_email
 from utils.monthly_metrics_config import merge_monthly_metrics_recipients
+from utils.monthly_metrics_delivery import build_operations_workbook, split_metrics_recipients
 from src.database.db_init import db
 
 logging.basicConfig(level=logging.INFO)
@@ -21,6 +23,7 @@ MONTH_NAMES_RU = {
     9: "Сентябрь", 10: "Октябрь", 11: "Ноябрь", 12: "Декабрь"
 }
 DEFAULT_METRICS_SOURCE_NAME = "Telegram"
+OPERATIONS_REPORT_RECIPIENT = "operations@ai-agentix.by"
 
 
 def monthly_report_day(year: int, month: int) -> int:
@@ -69,26 +72,7 @@ class MonthlyMetricsScheduler:
                 
                 logger.info(f"[MONTHLY METRICS] Generating metrics report for {days_in_month} days ({month_name})...")
                 
-                # Экспортируем метрики в Excel
-                exporter = MetricsExporter(db)
-                excel_data = await exporter.export_comprehensive_metrics(days=days_in_month)
-                
-                if not excel_data:
-                    logger.error("[MONTHLY METRICS] Failed to generate Excel report")
-                    return False
-                
-                logger.info(f"[MONTHLY METRICS] Excel report generated successfully ({len(excel_data)} bytes)")
-                
-                # Отправляем на email
-                logger.info(f"[MONTHLY METRICS] Sending report to {self.metrics_email}...")
-                email_sent = await send_monthly_metrics_email(
-                    excel_data=excel_data,
-                    month_name=f"{month_name} [{self.metrics_source_name}]",
-                    metrics_recipient=self.metrics_email,
-                )
-                
-                if not email_sent:
-                    logger.error("[MONTHLY METRICS] Failed to send email report")
+                if not await self._deliver_report(days_in_month, month_name):
                     return False
                 
                 logger.info("[MONTHLY METRICS] Email report sent successfully")
@@ -108,6 +92,47 @@ class MonthlyMetricsScheduler:
             traceback.print_exc()
             return False
     
+    async def _deliver_report(self, days: int, month_name: str) -> bool:
+        full_recipients, operations_recipients = split_metrics_recipients(
+            self.metrics_email, OPERATIONS_REPORT_RECIPIENT
+        )
+        if not (full_recipients or operations_recipients):
+            logger.error("[MONTHLY METRICS] No report recipients configured")
+            return False
+
+        delivered = True
+        for recipients, operations_only in (
+            (full_recipients, False),
+            (operations_recipients, True),
+        ):
+            if not recipients:
+                continue
+            label = "operations" if operations_only else "full"
+            try:
+                if operations_only:
+                    daily_usage = await FeatureUsageTracker(db.db_path).get_daily(days=days)
+                    excel_data = build_operations_workbook(daily_usage, FEATURE_USAGE_COLUMNS)
+                else:
+                    excel_data = await MetricsExporter(db).export_comprehensive_metrics(days=days)
+                if not excel_data:
+                    logger.error("[MONTHLY METRICS] Failed to generate %s Excel report", label)
+                    delivered = False
+                    continue
+                if not await send_monthly_metrics_email(
+                    excel_data=excel_data,
+                    month_name=f"{month_name} [{self.metrics_source_name}]",
+                    metrics_recipient=recipients,
+                    operations_only=operations_only,
+                ):
+                    logger.error("[MONTHLY METRICS] Failed to send %s email report", label)
+                    delivered = False
+                else:
+                    logger.info("[MONTHLY METRICS] %s email report sent successfully", label)
+            except Exception:
+                logger.exception("[MONTHLY METRICS] Failed to deliver %s report", label)
+                delivered = False
+        return delivered
+
     async def run_daily_check(self):
         """
         Запускает ежедневную проверку в 23:55.
@@ -196,24 +221,7 @@ class MonthlyMetricsScheduler:
             
             logger.info(f"[MONTHLY METRICS] FORCE SEND: Generating report for current period ({current_day} days)...")
             
-            # Генерируем отчет за текущее количество дней месяца
-            exporter = MetricsExporter(db)
-            excel_data = await exporter.export_comprehensive_metrics(days=current_day)
-            
-            if not excel_data:
-                logger.error("[MONTHLY METRICS] Failed to generate Excel report")
-                return False
-            
-            logger.info(f"[MONTHLY METRICS] Excel report generated ({len(excel_data)} bytes)")
-            
-            # Отправляем на email
-            email_sent = await send_monthly_metrics_email(
-                excel_data=excel_data,
-                month_name=f"{month_name} [{self.metrics_source_name}]",
-                metrics_recipient=self.metrics_email,
-            )
-            
-            if email_sent:
+            if await self._deliver_report(current_day, month_name):
                 logger.info("[MONTHLY METRICS] FORCE SEND: Email sent successfully (data NOT cleared)")
                 return True
             else:

@@ -459,7 +459,13 @@ def _build_monthly_metrics_email_content(month_name: str, generated_at: datetime
     return text.strip(), html
 
 
-async def send_monthly_metrics_email(excel_data: bytes, month_name: str, metrics_recipient: str = None):
+async def send_monthly_metrics_email(
+    excel_data: bytes,
+    month_name: str,
+    metrics_recipient: str | None = None,
+    *,
+    operations_only: bool = False,
+):
     """
     Отправка ежемесячного отчета по метрикам на email
     
@@ -467,18 +473,28 @@ async def send_monthly_metrics_email(excel_data: bytes, month_name: str, metrics
         excel_data: Данные Excel файла в байтах
         month_name: Название месяца для отчета (например, "Октябрь 2025")
         metrics_recipient: Email получателя (если None, используется EMAIL_TO)
+        operations_only: Отдельный отчёт по нажатиям для явного адресата
     """
     try:
-        recipient = metrics_recipient or EMAIL_TO
+        recipient = EMAIL_TO if metrics_recipient is None and not operations_only else metrics_recipient
+        if not recipient or not recipient.strip():
+            logger.error("Получатели ежемесячного отчета не заданы")
+            return False
         
         msg = MIMEMultipart('mixed')
-        msg['Subject'] = f'Ежемесячный отчет по метрикам X-LAB VET - {month_name}'
+        subject = 'Технические метрики X-LAB VET' if operations_only else 'Ежемесячный отчет по метрикам X-LAB VET'
+        msg['Subject'] = f'{subject} - {month_name}'
         msg['From'] = EMAIL_LOGIN
         msg['To'] = recipient
         msg['Reply-To'] = EMAIL_LOGIN
         msg['X-Mailer'] = 'Python/aiosmtplib'
 
-        text, html = _build_monthly_metrics_email_content(month_name)
+        if operations_only:
+            from utils.monthly_metrics_delivery import operations_email_content
+
+            text, html = operations_email_content(month_name)
+        else:
+            text, html = _build_monthly_metrics_email_content(month_name)
         body = MIMEMultipart('alternative')
         body.attach(MIMEText(text, 'plain', 'utf-8'))
         body.attach(MIMEText(html, 'html', 'utf-8'))
@@ -489,7 +505,8 @@ async def send_monthly_metrics_email(excel_data: bytes, month_name: str, metrics
         attachment.set_payload(excel_data)
         encoders.encode_base64(attachment)
         
-        filename = f"metrics_report_{datetime.now().strftime('%Y_%m')}.xlsx"
+        scope = 'operations' if operations_only else 'report'
+        filename = f"metrics_{scope}_{datetime.now().strftime('%Y_%m')}.xlsx"
         attachment.add_header('Content-Disposition', f'attachment; filename="{filename}"')
         msg.attach(attachment)
         
@@ -505,6 +522,10 @@ async def send_monthly_metrics_email(excel_data: bytes, month_name: str, metrics
                 password=EMAIL_PASSWORD,
             )
             
+            if response[0]:
+                logger.error("SMTP отклонил ежемесячный отчет для %d получателей", len(response[0]))
+                return False
+
             logger.info(f"Ежемесячный отчет успешно отправлен. SMTP Response: {response}")
             return True
         else:

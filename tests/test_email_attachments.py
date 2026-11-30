@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
 
 fake_config = ModuleType("config")
@@ -52,6 +53,56 @@ class EmailAttachmentTests(unittest.TestCase):
         self.assertEqual(part.get_filename(), "результат.pdf")
         self.assertEqual(part.get_payload(decode=True), attachment.data)
         self.assertEqual(part.get_content_disposition(), "attachment")
+
+
+class MonthlyEmailTests(unittest.IsolatedAsyncioTestCase):
+    async def test_operations_message_contains_only_operations_attachment_and_description(self):
+        send = AsyncMock(return_value=({}, "OK"))
+        with patch.object(fake_aiosmtplib, "send", send, create=True):
+            ok = await email_sender.send_monthly_metrics_email(
+                b"operations workbook", "Ноябрь 2026 [X-Lab]", "ops@example.test",
+                operations_only=True,
+            )
+
+        self.assertTrue(ok)
+        message = send.await_args.args[0]
+        self.assertEqual(message["To"], "ops@example.test")
+        self.assertIn("Технические метрики", message["Subject"])
+        self.assertIn("[X-Lab]", message["Subject"])
+        body, attachment = message.get_payload()
+        self.assertTrue(attachment.get_filename().startswith("metrics_operations_"))
+        self.assertEqual(attachment.get_payload(decode=True), b"operations workbook")
+        plain, html = [part.get_payload(decode=True).decode("utf-8") for part in body.get_payload()]
+        for content in (plain, html):
+            self.assertIn("Все нажатия по дням", content)
+            self.assertNotIn("Детальные данные", content)
+
+    async def test_explicitly_empty_recipient_group_does_not_send_to_default(self):
+        send = AsyncMock(return_value=({}, "OK"))
+        with patch.object(fake_aiosmtplib, "send", send, create=True):
+            for recipient, operations_only in (("", False), ("", True), (None, True)):
+                self.assertFalse(await email_sender.send_monthly_metrics_email(
+                    b"workbook", "Ноябрь 2026 [X-Lab]", recipient,
+                    operations_only=operations_only,
+                ))
+        send.assert_not_awaited()
+
+    async def test_full_report_keeps_its_subject_and_attachment(self):
+        send = AsyncMock(return_value=({}, "OK"))
+        with patch.object(fake_aiosmtplib, "send", send, create=True):
+            ok = await email_sender.send_monthly_metrics_email(
+                b"full workbook", "Ноябрь 2026 [X-Lab]", "full@example.test",
+            )
+
+        self.assertTrue(ok)
+        message = send.await_args.args[0]
+        self.assertEqual(message["To"], "full@example.test")
+        self.assertIn("Ежемесячный отчет по метрикам X-LAB VET", message["Subject"])
+        self.assertIn("[X-Lab]", message["Subject"])
+        body, attachment = message.get_payload()
+        self.assertTrue(attachment.get_filename().startswith("metrics_report_"))
+        self.assertEqual(attachment.get_payload(decode=True), b"full workbook")
+        self.assertEqual(body.get_content_subtype(), "alternative")
 
 
 if __name__ == "__main__":
