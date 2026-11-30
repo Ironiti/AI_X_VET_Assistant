@@ -2,6 +2,7 @@ import pandas as pd
 import json
 import os
 import re
+from html import escape as _faq_escape
 from typing import Dict, List, Any
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton
@@ -115,7 +116,7 @@ class FAQHandler:
             short_question = item['question'][:120] + "..." if len(item['question']) > 120 else item['question']
             keyboard.append([InlineKeyboardButton(
                 text=f"❓ {i+1}. {short_question}",
-                callback_data=f"faq_item_{i}"
+                callback_data=f"faq_id_{item['id']}"
             )])
         
         # Кнопки навигации
@@ -161,7 +162,7 @@ class FAQHandler:
         if current_index > 0:
             nav_buttons.append(InlineKeyboardButton(
                 text="⬅️ Предыдущий", 
-                callback_data=f"faq_item_{current_index - 1}"
+                callback_data=f"faq_id_{self.faq_data[current_index - 1]['id']}"
             ))
         
         nav_buttons.append(InlineKeyboardButton(
@@ -172,7 +173,7 @@ class FAQHandler:
         if current_index < total_items - 1:
             nav_buttons.append(InlineKeyboardButton(
                 text="Следующий ➡️", 
-                callback_data=f"faq_item_{current_index + 1}"
+                callback_data=f"faq_id_{self.faq_data[current_index + 1]['id']}"
             ))
         
         if nav_buttons:
@@ -284,7 +285,7 @@ class FAQHandler:
     
     async def show_faq_item(self, callback: CallbackQuery, item_index: int):
         """Показывает конкретный вопрос-ответ"""
-        if not self.faq_data or item_index >= len(self.faq_data):
+        if not 0 <= item_index < len(self.faq_data):
             await callback.answer("❌ Вопрос не найден")
             return
         
@@ -298,9 +299,9 @@ class FAQHandler:
             question=item['question']
         )
         
-        message = f"📚 *Вопрос #{item_index + 1}*\n\n"
-        message += f"❓ *Вопрос:* {item['question']}\n\n"
-        message += f"✅ *Ответ:* {item['answer']}\n\n"
+        message = f"📚 <b>Вопрос #{item_index + 1}</b>\n\n"
+        message += f"❓ <b>Вопрос:</b> {_faq_escape(item['question'])}\n\n"
+        message += f"✅ <b>Ответ:</b> {_faq_escape(item['answer'])}\n\n"
                 
         
         # Клавиатура для навигации
@@ -308,11 +309,11 @@ class FAQHandler:
         
         # Редактируем существующее сообщение
         try:
-            await callback.message.edit_text(message, parse_mode='Markdown', reply_markup=keyboard)
+            await callback.message.edit_text(message, parse_mode='HTML', reply_markup=keyboard)
         except Exception as e:
             print(f"Ошибка редактирования сообщения: {e}")
             # Если не удалось отредактировать, отправляем новое
-            await callback.message.answer(message, parse_mode='Markdown', reply_markup=keyboard)
+            await callback.message.answer(message, parse_mode='HTML', reply_markup=keyboard)
         
         await callback.answer()
     
@@ -344,7 +345,7 @@ class FAQHandler:
             short_question = item['question'][:50] + "..." if len(item['question']) > 50 else item['question']
             keyboard.append([InlineKeyboardButton(
                 text=f"🔍 {i+1}. {short_question}",
-                callback_data=f"faq_search_{i}"
+                callback_data=f"faq_id_{item['id']}"
             )])
         
         # Кнопки навигации
@@ -393,13 +394,13 @@ class FAQHandler:
             await message.answer("❌ По вашему запросу ничего не найдено")
             return
         
-        response = f"🔍 *Найдено результатов: {len(results)}*\n\n"
+        response = f"🔍 <b>Найдено результатов: {len(results)}</b>\n\n"
         
         end_index = min(start_index + 5, len(results))
         for i in range(start_index, end_index):
             item = results[i]
             short_question = item['question'][:50] + "..." if len(item['question']) > 50 else item['question']
-            response += f"{i+1}. {short_question}\n"
+            response += f"{i+1}. {_faq_escape(short_question)}\n"
         
         if len(results) > 5:
             total_pages = (len(results) + 4) // 5
@@ -415,7 +416,7 @@ class FAQHandler:
         self.user_sessions[user_id]["search_results"] = results
         self.user_sessions[user_id]["search_start_index"] = start_index
         
-        await message.answer(response, parse_mode='Markdown', reply_markup=keyboard)
+        await message.answer(response, parse_mode='HTML', reply_markup=keyboard)
 
 
 # Инициализация обработчика
@@ -522,40 +523,34 @@ async def handle_faq_callbacks(callback: CallbackQuery, state: FSMContext):
             faq_handler.user_sessions[user_id]["mode"] = "list"
             await faq_handler.show_faq_page(callback.message, page, callback.message)
         
-        # 2. Просмотр конкретного вопроса из основного списка
-        elif len(parts) >= 3 and parts[1] == "item" and parts[2].isdigit():
-            item_index = int(parts[2])
+        # Resolve current stable IDs and indexes from the legacy 360-item menu.
+        elif len(parts) == 3 and parts[1] in {"id", "item"} and parts[2].isdigit():
+            if not faq_handler.is_loaded:
+                await faq_handler.initialize()
+            faq_id = int(parts[2]) + (1 if parts[1] == "item" else 0)
+            item_index = next((i for i, item in enumerate(faq_handler.faq_data)
+                               if item['id'] == faq_id), -1)
             faq_handler.user_sessions[user_id]["mode"] = "item"
             await faq_handler.show_faq_item(callback, item_index)
-        
-        # 3. Просмотр результата поиска
-        elif len(parts) >= 3 and parts[1] == "search" and parts[2].isdigit():
-            item_index = int(parts[2])
-            faq_handler.user_sessions[user_id]["mode"] = "item"
-            
-            if "search_results" in faq_handler.user_sessions[user_id]:
-                results = faq_handler.user_sessions[user_id]["search_results"]
-                if item_index < len(results):
-                    # Находим соответствующий вопрос в основном массиве
-                    search_item = results[item_index]
-                    main_index = next((i for i, item in enumerate(faq_handler.faq_data) 
-                                    if item['id'] == search_item['id']), -1)
-                    if main_index != -1:
-                        await faq_handler.show_faq_item(callback, main_index)
-        
+
+        elif len(parts) == 3 and parts[1] == "search" and parts[2].isdigit():
+            # Old search positions cannot be recovered after the bot restarts.
+            await callback.answer("Откройте поиск заново")
+            return
+
         # 4. Навигация по страницам поиска
         elif len(parts) >= 4 and parts[1] == "search" and parts[2] == "nav" and parts[3].isdigit():
             start_index = int(parts[3])
             if "search_results" in faq_handler.user_sessions[user_id]:
                 results = faq_handler.user_sessions[user_id]["search_results"]
                 
-                response = f"🔍 *Найдено результатов: {len(results)}*\n\n"
+                response = f"🔍 <b>Найдено результатов: {len(results)}</b>\n\n"
                 end_index = min(start_index + 5, len(results))
                 
                 for i in range(start_index, end_index):
                     item = results[i]
                     short_question = item['question'][:120] + "..." if len(item['question']) > 120 else item['question']
-                    response += f"{i+1}. {short_question}\n"
+                    response += f"{i+1}. {_faq_escape(short_question)}\n"
                 
                 if len(results) > 5:
                     total_pages = (len(results) + 4) // 5
@@ -565,7 +560,7 @@ async def handle_faq_callbacks(callback: CallbackQuery, state: FSMContext):
                 keyboard = faq_handler.create_search_results_keyboard(results, start_index)
                 
                 try:
-                    await callback.message.edit_text(response, parse_mode='Markdown', reply_markup=keyboard)
+                    await callback.message.edit_text(response, parse_mode='HTML', reply_markup=keyboard)
                 except Exception as e:
                     print(f"Ошибка редактирования: {e}")
                     await callback.answer("Ошибка обновления")

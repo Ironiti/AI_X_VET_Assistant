@@ -1,4 +1,5 @@
 from bot.handlers.answer_deadlines import answer_deadline
+from bot.handlers.answer_faq import faq_reply
 from aiogram import Router, F
 from aiogram.types import (
     Message,
@@ -2881,10 +2882,10 @@ async def handle_general_question(
             await safe_cancel_animation(animation_task)
             await safe_delete_message(loading_msg)
             await safe_delete_message(gif_msg)
-            if deadline_override := answer_deadline(question_text):
-                await message.answer(deadline_override, parse_mode=None)
+            if fallback_reply := answer_deadline(question_text) or faq_reply(question_text):
+                await message.answer(fallback_reply, parse_mode=None)
                 try:
-                    await state.update_data(last_question=question_text, last_bot_response=deadline_override)
+                    await state.update_data(last_question=question_text, last_bot_response=fallback_reply)
                 except Exception:
                     logger.exception('[DEADLINES] Could not update general answer state')
                 try:
@@ -3033,8 +3034,8 @@ async def handle_general_question(
             return
 
         answer = response.generations[0][0].text.strip()
-        if deadline_override := answer_deadline(question_text, answer, context_codes=all_test_codes):
-            answer = html.escape(deadline_override, quote=False)
+        if fallback_reply := answer_deadline(question_text, answer, context_codes=all_test_codes) or faq_reply(question_text, answer):
+            answer = html.escape(fallback_reply, quote=False)
         
         # 7. Проверка качества ответа
         if await _is_unhelpful_answer(answer, question_text):
