@@ -28,6 +28,10 @@ def api_settings():
 
 
 def chat_model_name(model_name):
+    if USE_POLZA_AI and model_name in {
+        "google/gemini-2.5-flash-lite", "@preset/vet-ai-agent"
+    }:
+        return os.getenv("POLZA_CHAT_MODEL", "").strip() or model_name
     if USE_TIMEWEB_AI and model_name in {
         "google/gemini-2.5-flash-lite", "@preset/vet-ai-agent"
     }:
