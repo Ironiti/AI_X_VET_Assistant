@@ -9,10 +9,10 @@ TEMPERATURE = 0
 TOP_P = 1.0
 
 from models.ai_provider import (
-    USE_POLZA_AI, USE_TIMEWEB_AI, api_settings, chat_model_name, chat_retry_options,
+    USE_AIAI, USE_POLZA_AI, USE_TIMEWEB_AI, api_settings, chat_model_name, chat_retry_options,
 )
 
-if USE_TIMEWEB_AI:
+if USE_TIMEWEB_AI or USE_AIAI:
     api_settings()  # Validate the selected key without requiring legacy credentials.
 elif USE_POLZA_AI:
     if not POLZA_AI_API_KEY:
@@ -47,7 +47,7 @@ qwq_32b_instruct_free = make_chat("qwen/qwq-32b:free", streaming=False)
 deepseek_r1_instruct_free = make_chat("deepseek/deepseek-r1:free", streaming=False)
 gemini_2_5_pro_exp_free = make_chat("google/gemini-2.5-pro-exp-03-25:free", streaming=False)
 
-if USE_POLZA_AI or USE_TIMEWEB_AI:
+if USE_POLZA_AI or USE_TIMEWEB_AI or USE_AIAI:
     Google_Gemini_2_5_Flash_Lite = make_chat("google/gemini-2.5-flash-lite", streaming=False)
 else:
     Google_Gemini_2_5_Flash_Lite = make_chat("@preset/vet-ai-agent", streaming=False)

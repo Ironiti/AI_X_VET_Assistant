@@ -30,7 +30,7 @@ else:
     device = torch.device('cpu')
 
 from models.ai_provider import (
-    USE_POLZA_AI, USE_TIMEWEB_AI, api_settings,
+    USE_AIAI, USE_POLZA_AI, USE_TIMEWEB_AI, api_settings,
     embedding_api_model_name, embedding_retry_options,
 )
 
@@ -245,7 +245,7 @@ class QwenEmbeddings(Embeddings):
 
 
 
-if USE_POLZA_AI or USE_TIMEWEB_AI:
+if USE_POLZA_AI or USE_TIMEWEB_AI or USE_AIAI:
     pr_model = 'text-embedding-3-large'
     fa_model = 'text-embedding-3-large'
 else:

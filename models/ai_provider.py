@@ -9,14 +9,20 @@ from config import OPENROUTER_API_KEY, POLZA_AI_API_KEY
 
 
 AI_PROVIDER = os.getenv("AI_PROVIDER", "polza").strip().lower() or "polza"
-if AI_PROVIDER not in {"polza", "timeweb", "openrouter"}:
+if AI_PROVIDER not in {"polza", "timeweb", "openrouter", "aiai"}:
     raise RuntimeError("Unsupported AI_PROVIDER setting.")
 
 USE_TIMEWEB_AI = AI_PROVIDER == "timeweb"
 USE_POLZA_AI = AI_PROVIDER == "polza"
+USE_AIAI = AI_PROVIDER == "aiai"
 
 
 def api_settings():
+    if USE_AIAI:
+        key = os.getenv("AIAI_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("AIAI_API_KEY not found.")
+        return "https://api.aiai.by/v1", key
     if USE_TIMEWEB_AI:
         key = os.getenv("TIMEWEB_AI_API_KEY", "").strip()
         if not key:
@@ -28,6 +34,10 @@ def api_settings():
 
 
 def chat_model_name(model_name):
+    if USE_AIAI and model_name in {
+        "google/gemini-2.5-flash-lite", "@preset/vet-ai-agent"
+    }:
+        return os.getenv("AIAI_CHAT_MODEL", "").strip() or "gemini-3.1-flash-lite"
     if USE_POLZA_AI and model_name in {
         "google/gemini-2.5-flash-lite", "@preset/vet-ai-agent"
     }:
