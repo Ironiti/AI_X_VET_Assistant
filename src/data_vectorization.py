@@ -268,7 +268,15 @@ class DataProcessor:
         print(f'[INFO] Cleaned query: "{cleaned_query}"')
 
         if filter_dict:
-            all_tests = self.vector_store.get()
+            # Ask the store for the exact code first, without materializing the whole catalog.
+            code = filter_dict.get("test_code")
+            if len(filter_dict) == 1 and isinstance(code, str) and code:
+                all_tests = self.vector_store.get(where={"test_code": code.upper()})
+                # Legacy catalogs may store mixed-case codes; retain case-insensitive lookup.
+                if not all_tests["metadatas"]:
+                    all_tests = self.vector_store.get()
+            else:
+                all_tests = self.vector_store.get()
             
             matches = []
             for i, metadata in enumerate(all_tests['metadatas']):
