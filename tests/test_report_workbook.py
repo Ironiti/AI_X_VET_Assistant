@@ -38,8 +38,9 @@ def sample_report():
             ("select", "{=2+2}", None, "selected"),
         ))
     ]
+    previous = dict(daily, date="2026-08-02", requests=0, askers=0, dau=0, actions=0)
     return dict(
-        start=datetime(2026, 8, 3), end=datetime(2026, 8, 4), days=1, daily=[daily],
+        start=datetime(2026, 8, 2), end=datetime(2026, 8, 4), days=2, daily=[previous, daily],
         summary=summary, rows=rows,
         feature_usage=[dict(feature="Кнопка теста", key="test", clicks=3,
                             unique_users=2, share_percentage=100)],
@@ -88,10 +89,23 @@ class ReportWorkbookTests(unittest.IsolatedAsyncioTestCase):
             names.insert(-1, "📌 Функции меню")
         self.assertEqual(list(tables), names)
         self.assertEqual(len(charts), 4)
-        self.assertEqual(metric(tables[SHEETS[0]], "Запросы"), 3)
-        self.assertEqual(metric(tables[SHEETS[0]], "Доля запросов с ответом"), 0.5)
-        self.assertAlmostEqual(metric(tables[SHEETS[4]], "Доля положительных"), 2 / 3)
-        self.assertAlmostEqual(metric(tables[SHEETS[4]], "Доля ответивших на оценку"), 3 / 5)
+        summary, instructions, clients, technical, quality, details = [tables[n] for n in SHEETS]
+        self.assertEqual(summary[0][0], "ОТЧЕТ ПО МЕТРИКАМ СИСТЕМЫ")
+        self.assertEqual(metric(summary, "📊 Всего запросов обработано"), 3)
+        self.assertEqual(metric(summary, "  📅 За последний день"), 3)
+        self.assertEqual(metric(summary, "  • Retention 1 день"), "50.0%")
+        self.assertIsNone(metric(summary, "  • Retention 30 дней"))
+        self.assertEqual(metric(summary, "✅ Успешность решения (доля запросов с результатом)"), "50.0%")
+        self.assertEqual(instructions[2], ["Метрика", "Что обозначает", "Норма", "Интерпретация"])
+        self.assertEqual(clients[2], ["Дата", "DAU", "Всего запросов", "Запросов/пользователь"])
+        self.assertEqual(clients[3:5], [["2026-08-03", 4, 3, 1.5], ["2026-08-02", 0, 0, None]])
+        self.assertIn(["2026-08", 3, 3], clients)
+        self.assertEqual(technical[3], ["code_search", 1, 6, 0, 1])
+        self.assertEqual(quality[3][1:], [3, "100%"])
+        self.assertEqual(quality[4][1:], [1, "33%"])
+        self.assertEqual(details[2], ["Дата/Время", "Пользователь", "Тип взаимодействия",
+                                      "Текст/Сообщение", "Время обработки (сек)", "Статус"])
+        self.assertIn("$B$5:$B$6", "".join(charts))
         self.assertIn("Кнопка теста", text)
         self.assertIn("анализ", text)
         self.assertIn("=2+3", text)
@@ -99,8 +113,7 @@ class ReportWorkbookTests(unittest.IsolatedAsyncioTestCase):
         for secret in ("987654321", "987654322", "123-45-67", "myname", "example.org"):
             self.assertNotIn(secret, text)
         self.assertIn("Выбор из списка", text)
-        self.assertIn("03.08.2026", text)
-        self.assertIn("МСК", text)
+        self.assertIn("2026-08-03", text)
 
     async def test_only_daily_clicks_are_optional(self):
         report = sample_report()
@@ -129,23 +142,23 @@ class ReportWorkbookTests(unittest.IsolatedAsyncioTestCase):
         report.update(system=[], feature_usage=[], daily_usage=[], monthly_usage=[], rows=[])
         blob = await MetricsExporter(None).export_comprehensive_metrics(report=report)
         tables, _, _ = inspect_xlsx(blob)
-        self.assertIsNone(metric(tables[SHEETS[0]], "Доля запросов с ответом"))
-        self.assertIsNone(metric(tables[SHEETS[4]], "Доля положительных"))
-        self.assertIsNone(metric(tables[SHEETS[4]], "Доля ответивших на оценку"))
+        summary = tables[SHEETS[0]]
+        self.assertIsNone(metric(summary, "✅ Успешность решения (доля запросов с результатом)"))
+        self.assertIsNone(metric(summary, "⚡ Время ответа ≤ 3 секунд"))
+        self.assertIsNone(metric(summary, "⏱️ Среднее время ответа"))
 
     async def test_dau_and_full_report_load_one_snapshot_each(self):
         exporter = MetricsExporter(SimpleNamespace(db_path="fake.db"))
         loader = AsyncMock(return_value=sample_report())
         with patch.dict("sys.modules", {"src.database.report_metrics": SimpleNamespace(load_report=loader)}):
-            blob = await exporter.export_dau_report(1)
-            loader.assert_awaited_once_with("fake.db", days=1)
+            blob = await exporter.export_dau_report(2)
+            loader.assert_awaited_once_with("fake.db", days=2)
             loader.reset_mock()
-            await exporter.export_comprehensive_metrics(1)
-            loader.assert_awaited_once_with("fake.db", days=1)
+            await exporter.export_comprehensive_metrics(2)
+            loader.assert_awaited_once_with("fake.db", days=2)
         tables, charts, _ = inspect_xlsx(blob)
         self.assertEqual(list(tables), ["📊 DAU Отчет"])
         self.assertEqual(len(charts), 1)
         self.assertIn("<c:lineChart>", charts[0])
-        self.assertIn("$C$6", charts[0])
-        daily = next(row for row in tables["📊 DAU Отчет"] if 11 in row)
-        self.assertEqual(daily[1:7], [4, 8, 11, 3, 2, 1.5])
+        self.assertIn("$B$4:$B$5", charts[0])
+        self.assertEqual(tables["📊 DAU Отчет"][2], ["2026-08-03", 4, 3, 1.5])
