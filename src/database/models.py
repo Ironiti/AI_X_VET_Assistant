@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import re
 
 from src.data_vectorization import DataProcessor
+from src.database.report_metrics import load_report
 
 class Database:
     def __init__(self, db_path: str):
@@ -1733,32 +1734,8 @@ class Database:
             self._user_cache.clear()
             
     async def get_dau_metrics_optimized(self, days: int = 30):
-        """Оптимизированная версия получения DAU метрик"""
-        try:
-            async with aiosqlite.connect(self.db_path) as db:
-                db.row_factory = aiosqlite.Row
-                
-                start_date = datetime.now() - timedelta(days=days)
-                
-                # Используем агрегированные данные из user_activity вместо request_metrics
-                cursor = await db.execute('''
-                    SELECT
-                        ua.activity_date,
-                        COUNT(DISTINCT ua.user_id) as dau,
-                        SUM(ua.request_count) as total_requests,
-                        AVG(ua.request_count) as avg_requests_per_user
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date >= DATE(?)
-                    AND u.role != 'admin'
-                    GROUP BY ua.activity_date
-                    ORDER BY ua.activity_date DESC
-                ''', (start_date,))
-                
-                return [dict(row) for row in await cursor.fetchall()]
-        except Exception as e:
-            print(f"[ERROR] Failed to get DAU metrics: {e}")
-            return []
+        """Совместимость со старым именем метода."""
+        return await self.get_dau_metrics(days=days)
     
     async def get_user_role(self, telegram_id: int):
         user = await self.get_user(telegram_id)
@@ -2228,39 +2205,31 @@ class Database:
 
     
     async def update_daily_metrics(self):
-        """Обновляет ежедневные метрики"""
-        try:
-            today = datetime.now().date()
-            
-            async with aiosqlite.connect(self.db_path) as db:
-                # Получаем статистику за сегодня
-                cursor = await db.execute('''
-                    SELECT 
-                        COUNT(*) as total,
-                        SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful,
-                        SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as failed,
-                        AVG(response_time) as avg_time,
-                        MAX(response_time) as max_time,
-                        MIN(response_time) as min_time,
-                        COUNT(DISTINCT user_id) as unique_users
-                    FROM request_metrics
-                    WHERE DATE(timestamp) = ?
-                ''', (today,))
-                
-                stats = await cursor.fetchone()
-                
-                if stats and stats[0] > 0:
-                    await db.execute('''
-                        INSERT OR REPLACE INTO bot_metrics
-                        (metric_date, total_requests, successful_requests, failed_requests,
-                         avg_response_time, max_response_time, min_response_time, unique_users)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (today, stats[0], stats[1] or 0, stats[2] or 0, stats[3] or 0, 
-                          stats[4] or 0, stats[5] or 0, stats[6] or 0))
-                    
-                    await db.commit()
-        except Exception as e:
-            print(f"[ERROR] Failed to update daily metrics: {e}")
+        """Обновляет обработку запросов за текущий московский день."""
+        report = await load_report(self.db_path, days=1)
+        summary = report["summary"]
+        timing = summary["timing"]
+        errors = summary["status"]["error"]
+        # Технически обработанный запрос не обязательно дал точный ответ.
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO bot_metrics
+                    (metric_date, total_requests, successful_requests, failed_requests,
+                     avg_response_time, max_response_time, min_response_time, unique_users)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(metric_date) DO UPDATE SET
+                    total_requests = excluded.total_requests,
+                    successful_requests = excluded.successful_requests,
+                    failed_requests = excluded.failed_requests,
+                    avg_response_time = excluded.avg_response_time,
+                    max_response_time = excluded.max_response_time,
+                    min_response_time = excluded.min_response_time,
+                    unique_users = excluded.unique_users
+            """, (
+                report["daily"][0]["date"], summary["requests"], summary["requests"] - errors, errors,
+                timing["avg"], timing["max"], timing["min"], summary["askers"],
+            ))
+            await db.commit()
     
     async def get_metrics_summary(self, days: int = 7):
         """Получает сводку метрик за период"""
@@ -2709,199 +2678,33 @@ class Database:
             traceback.print_exc()
     
     async def get_dau_metrics(self, days: int = 30):
-        """
-        Получает метрики Daily Active Users за последние N дней - ИСКЛЮЧАЯ администраторов.
-        ИСПРАВЛЕНО: использует user_activity для корректного подсчета активности за 30 дней
-        """
-        try:
-            async with aiosqlite.connect(self.db_path) as db:
-                db.row_factory = aiosqlite.Row
-                
-                start_date = datetime.now() - timedelta(days=days)
-                
-                # Используем user_activity для корректного подсчета DAU за период
-                cursor = await db.execute('''
-                    SELECT
-                        ua.activity_date,
-                        COUNT(DISTINCT ua.user_id) as dau,
-                        COALESCE(SUM(ua.request_count), 0) as total_requests,
-                        CASE
-                            WHEN COUNT(DISTINCT ua.user_id) > 0
-                            THEN CAST(COALESCE(SUM(ua.request_count), 0) AS REAL) / COUNT(DISTINCT ua.user_id)
-                            ELSE 0
-                        END as avg_requests_per_user
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date >= DATE(?) AND u.role != 'admin'
-                    GROUP BY ua.activity_date
-                    ORDER BY ua.activity_date DESC
-                ''', (start_date,))
-                
-                return [dict(row) for row in await cursor.fetchall()]
-        except Exception as e:
-            print(f"[ERROR] Failed to get DAU metrics: {e}")
-            import traceback
-            traceback.print_exc()
-            return []
+        """Активные пользователи и запросы за каждый день, начиная с сегодняшнего."""
+        report = await load_report(self.db_path, days=days)
+        return [
+            {
+                "activity_date": day["date"],
+                "dau": day["dau"],
+                "total_requests": day["requests"],
+                "avg_requests_per_user": day["requests"] / day["dau"] if day["dau"] else 0,
+            }
+            for day in reversed(report["daily"])
+        ]
 
     async def get_valid_requests_by_day(self, days: int = 30) -> dict:
-        """
-        Возвращает количество *валидных* запросов по дням.
-
-        Используется для отчётов, где «Всего запросов» должно соответствовать
-        прежней семантике: только запросы, залогированные в request_metrics
-        (general/code_search/name_search), исключая админов.
-
-        Важно: НЕ использует user_activity, потому что user_activity отражает
-        любую активность (включая навигацию и шаги регистрации) и может
-        раздувать «Всего запросов».
-        """
-        try:
-            start_date = datetime.now() - timedelta(days=days)
-
-            async with aiosqlite.connect(self.db_path) as db:
-                cursor = await db.execute('''
-                    SELECT
-                        DATE(rm.timestamp) as activity_date,
-                        COUNT(*) as total_requests
-                    FROM request_metrics rm
-                    JOIN users u ON rm.user_id = u.telegram_id
-                    WHERE rm.timestamp >= ?
-                      AND rm.request_type IN ('general', 'code_search', 'name_search')
-                      AND u.role != 'admin'
-                    GROUP BY DATE(rm.timestamp)
-                ''', (start_date,))
-
-                rows = await cursor.fetchall()
-                # activity_date в SQLite DATE() возвращается как строка YYYY-MM-DD
-                return {row[0]: (row[1] or 0) for row in rows if row and row[0]}
-        except Exception as e:
-            print(f"[ERROR] Failed to get valid requests by day: {e}")
-            import traceback
-            traceback.print_exc()
-            return {}
+        """Только вопросы и поиски, без навигации и открытия карточек."""
+        report = await load_report(self.db_path, days=days)
+        return {day["date"]: day["requests"] for day in report["daily"]}
     
     async def get_retention_metrics(self):
-        """
-        Получает метрики возвратности пользователей (ИСКЛЮЧАЯ администраторов).
-        ИСПРАВЛЕНО: правильный расчет retention за последние 30 дней
-        Retention X дней = (пользователи активные СЕГОДНЯ, которые также были активны X дней назад) / (пользователи активные X дней назад)
-        """
-        try:
-            async with aiosqlite.connect(self.db_path) as db:
-                db.row_factory = aiosqlite.Row
-                
-                today = datetime.now().date()
-                
-                # Пользователи активные сегодня (ИСКЛЮЧАЯ админов)
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua.user_id) as today_users
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date = ? AND u.role != 'admin'
-                ''', (today,))
-                today_users = (await cursor.fetchone())['today_users']
-                
-                # ========== Retention 1 день ==========
-                # Сколько из пользователей вчера вернулись сегодня
-                yesterday = today - timedelta(days=1)
-                
-                # Количество пользователей вчера
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua.user_id) as yesterday_users
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date = ? AND u.role != 'admin'
-                ''', (yesterday,))
-                yesterday_users = (await cursor.fetchone())['yesterday_users']
-                
-                # Сколько из них вернулись сегодня
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua1.user_id) as returned
-                    FROM user_activity ua1
-                    JOIN users u ON ua1.user_id = u.telegram_id
-                    WHERE ua1.activity_date = ? AND u.role != 'admin'
-                    AND EXISTS (
-                        SELECT 1 FROM user_activity ua2
-                        WHERE ua2.user_id = ua1.user_id
-                        AND ua2.activity_date = ?
-                    )
-                ''', (yesterday, today))
-                returned_1d = (await cursor.fetchone())['returned']
-                
-                # ========== Retention 7 дней ==========
-                # Сколько из пользователей 7 дней назад были активны В ЛЮБОЙ ДЕНЬ за последние 7 дней
-                week_ago = today - timedelta(days=7)
-                
-                # Количество пользователей 7 дней назад
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua.user_id) as week_ago_users
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date = ? AND u.role != 'admin'
-                ''', (week_ago,))
-                week_ago_users = (await cursor.fetchone())['week_ago_users']
-                
-                # Сколько из них были активны в последующие 7 дней
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua1.user_id) as returned
-                    FROM user_activity ua1
-                    JOIN users u ON ua1.user_id = u.telegram_id
-                    WHERE ua1.activity_date = ? AND u.role != 'admin'
-                    AND EXISTS (
-                        SELECT 1 FROM user_activity ua2
-                        WHERE ua2.user_id = ua1.user_id
-                        AND ua2.activity_date > ?
-                        AND ua2.activity_date <= ?
-                    )
-                ''', (week_ago, week_ago, today))
-                returned_7d = (await cursor.fetchone())['returned']
-                
-                # ========== Retention 30 дней ==========
-                # Сколько из пользователей 30 дней назад были активны В ЛЮБОЙ ДЕНЬ за последние 30 дней
-                month_ago = today - timedelta(days=30)
-                
-                # Количество пользователей 30 дней назад
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua.user_id) as month_ago_users
-                    FROM user_activity ua
-                    JOIN users u ON ua.user_id = u.telegram_id
-                    WHERE ua.activity_date = ? AND u.role != 'admin'
-                ''', (month_ago,))
-                month_ago_users = (await cursor.fetchone())['month_ago_users']
-                
-                # Сколько из них были активны в последующие 30 дней
-                cursor = await db.execute('''
-                    SELECT COUNT(DISTINCT ua1.user_id) as returned
-                    FROM user_activity ua1
-                    JOIN users u ON ua1.user_id = u.telegram_id
-                    WHERE ua1.activity_date = ? AND u.role != 'admin'
-                    AND EXISTS (
-                        SELECT 1 FROM user_activity ua2
-                        WHERE ua2.user_id = ua1.user_id
-                        AND ua2.activity_date > ?
-                        AND ua2.activity_date <= ?
-                    )
-                ''', (month_ago, month_ago, today))
-                returned_30d = (await cursor.fetchone())['returned']
-                
-                return {
-                    'today_users': today_users,
-                    'retention_1d': (returned_1d / yesterday_users * 100) if yesterday_users > 0 else 0,
-                    'retention_7d': (returned_7d / week_ago_users * 100) if week_ago_users > 0 else 0,
-                    'retention_30d': (returned_30d / month_ago_users * 100) if month_ago_users > 0 else 0,
-                    'returned_1d': returned_1d,
-                    'returned_7d': returned_7d,
-                    'returned_30d': returned_30d,
-                    'base_1d': yesterday_users,
-                    'base_7d': week_ago_users,
-                    'base_30d': month_ago_users
-                }
-        except Exception as e:
-            print(f"[ERROR] Failed to get retention metrics: {e}")
-            import traceback
-            traceback.print_exc()
-            return None
+        """Какая доля пользователей каждого исходного дня вернулась сегодня."""
+        report = await load_report(self.db_path, days=1)
+        today = report["daily"][0]
+        result = {"today_users": today["dau"]}
+        for lag, (returned, base) in today["retention"].items():
+            result[f"returned_{lag}d"] = returned
+            result[f"base_{lag}d"] = base
+            result[f"retention_{lag}d"] = 100 * returned / base if base else 0
+        return result
     
     async def get_session_metrics(self, days: int = 7):
         """
@@ -2982,62 +2785,31 @@ class Database:
             print(f"[ERROR] Failed to update system metrics: {e}")
     
     async def update_quality_metrics(self):
-        """
-        Обновляет метрики качества работы бота.
-        ИСПРАВЛЕНО: success=FALSE теперь считается как "вне специализации", а не ошибка.
-        """
-        try:
-            today = datetime.now().date()
-            
-            async with aiosqlite.connect(self.db_path) as db:
-                # Подсчитываем метрики за сегодня ТОЛЬКО для валидных типов запросов
-                # SQLite допускает хранение BOOLEAN как 0/1 или строк.
-                # Чтобы метрики не "обнулялись" из-за типа данных, используем IN-списки.
-                cursor = await db.execute('''
-                    SELECT
-                        COUNT(*) as total,
-                        -- Корректные ответы с данными
-                        SUM(CASE WHEN has_answer IN (1, '1', 'true', 'True', 'TRUE') THEN 1 ELSE 0 END) as correct,
-                        -- 🔵 Вне специализации/нет результата.
-                        -- ВАЖНО: считаем по той же логике, что и статус в листе «📋 Детали»:
-                        --   «✅ Обработано (нет результата)» = success=TRUE и has_answer=FALSE.
-                        -- Дополнительно (на случай иной схемы логирования) включаем success=FALSE.
-                        SUM(
-                            CASE
-                                WHEN success IN (0, '0', 'false', 'False', 'FALSE') THEN 1
-                                WHEN success IN (1, '1', 'true', 'True', 'TRUE')
-                                     AND has_answer IN (0, '0', 'false', 'False', 'FALSE') THEN 1
-                                ELSE 0
-                            END
-                        ) as out_of_scope,
-                        -- Нет информации (оставляем для совместимости): success=TRUE, но has_answer=FALSE
-                        SUM(CASE WHEN success IN (1, '1', 'true', 'True', 'TRUE')
-                                  AND has_answer IN (0, '0', 'false', 'False', 'FALSE') THEN 1 ELSE 0 END) as no_answer,
-                        SUM(CASE WHEN request_type = 'code_search' THEN 1 ELSE 0 END) as code_search,
-                        SUM(CASE WHEN request_type = 'name_search' THEN 1 ELSE 0 END) as name_search,
-                        SUM(CASE WHEN request_type = 'general' THEN 1 ELSE 0 END) as general_question
-                    FROM request_metrics
-                    WHERE DATE(timestamp) = ?
-                    AND request_type IN ('general', 'code_search', 'name_search')
-                ''', (today,))
-                
-                stats = await cursor.fetchone()
-                
-                if stats and stats[0] > 0:
-                    # NOTE: В таблице quality_metrics поле называется "incorrect_answers"
-                    # но семантически теперь это "out_of_scope" (вне специализации)
-                    await db.execute('''
-                        INSERT OR REPLACE INTO quality_metrics
-                        (metric_date, total_queries, correct_answers, incorrect_answers,
-                         no_answer, code_search_count, name_search_count,
-                         general_question_count, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (today, stats[0], stats[1], stats[2], stats[3],
-                          stats[4], stats[5], stats[6], datetime.now()))
-                    
-                    await db.commit()
-        except Exception as e:
-            print(f"[ERROR] Failed to update quality metrics: {e}")
+        """Сохраняет результаты поиска за текущий московский день."""
+        report = await load_report(self.db_path, days=1)
+        summary = report["summary"]
+        status = summary["status"]
+        # Историческое поле incorrect_answers — только вопросы вне темы.
+        # Ошибки обработки идут в bot_metrics.failed_requests, не в no_answer.
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("""
+                INSERT INTO quality_metrics
+                    (metric_date, total_queries, correct_answers, incorrect_answers,
+                     no_answer, code_search_count, name_search_count, general_question_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(metric_date) DO UPDATE SET
+                    total_queries = excluded.total_queries,
+                    correct_answers = excluded.correct_answers,
+                    incorrect_answers = excluded.incorrect_answers,
+                    no_answer = excluded.no_answer,
+                    code_search_count = excluded.code_search_count,
+                    name_search_count = excluded.name_search_count,
+                    general_question_count = excluded.general_question_count
+            """, (
+                report["daily"][0]["date"], summary["requests"], status["found"], status["off"],
+                status["empty"], summary["code_search"], summary["name_search"], summary["general"],
+            ))
+            await db.commit()
     
     async def get_quality_metrics_summary(self, days: int = 7):
         """

@@ -11,7 +11,8 @@ from src.database.feature_usage import (
     FeatureUsageTracker,
     get_main_menu_feature,
 )
-from utils.metrics_exporter import MetricsExporter
+from src.database.report_metrics import _menu
+from utils.report_workbook import _Report
 
 
 def _create_users_table(db_path) -> None:
@@ -116,6 +117,14 @@ def test_tracker_returns_monthly_history(tmp_path):
     assert by_month[old_date.strftime("%Y-%m")]["gallery"] == 1
 
 
+def _menu_snapshot(db_path):
+    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+    with sqlite3.connect(db_path) as connection:
+        menu = _menu(connection, (start.isoformat(" "), end.isoformat(" ")), [start.date().isoformat()])
+    return dict(start=start, end=end, daily=[], rows=[], summary={}, system=[], **menu)
+
+
 def test_client_sheet_contains_monthly_feature_chart(tmp_path):
     db_path = tmp_path / "metrics.db"
     _create_users_table(db_path)
@@ -124,22 +133,9 @@ def test_client_sheet_contains_monthly_feature_chart(tmp_path):
         tracker.log_main_menu_selection(101, "results_request", "🧪 Запрос по результатам")
     )
 
-    class FakeDatabase:
-        def __init__(self, path):
-            self.db_path = str(path)
-
-        async def get_dau_metrics(self, _days):
-            return []
-
-        async def get_valid_requests_by_day(self, _days):
-            return {}
-
     output = io.BytesIO()
-    workbook = xlsxwriter.Workbook(output, {"in_memory": True})
-    exporter = MetricsExporter(FakeDatabase(db_path))
-    formats = exporter._create_formats(workbook)
-    asyncio.run(exporter._create_client_metrics_sheet(workbook, formats, 30))
-    workbook.close()
+    with xlsxwriter.Workbook(output, {"in_memory": True}) as workbook:
+        _Report(workbook, _menu_snapshot(db_path)).clients()
 
     with zipfile.ZipFile(io.BytesIO(output.getvalue())) as archive:
         workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")
@@ -162,16 +158,9 @@ def test_feature_usage_sheet_contains_one_daily_total_series(tmp_path):
         tracker.log_main_menu_selection(101, "question", "🔬 Задать вопрос")
     )
 
-    class FakeDatabase:
-        def __init__(self, path):
-            self.db_path = str(path)
-
     output = io.BytesIO()
-    workbook = xlsxwriter.Workbook(output, {"in_memory": True})
-    exporter = MetricsExporter(FakeDatabase(db_path))
-    formats = exporter._create_formats(workbook)
-    asyncio.run(exporter._create_feature_usage_sheet(workbook, formats, 30))
-    workbook.close()
+    with xlsxwriter.Workbook(output, {"in_memory": True}) as workbook:
+        _Report(workbook, _menu_snapshot(db_path)).menu()
 
     with zipfile.ZipFile(io.BytesIO(output.getvalue())) as archive:
         workbook_xml = archive.read("xl/workbook.xml").decode("utf-8")

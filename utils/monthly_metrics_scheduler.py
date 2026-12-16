@@ -7,12 +7,12 @@ from datetime import datetime, timedelta
 from calendar import monthrange
 import os
 
-from src.database.feature_usage import FEATURE_USAGE_COLUMNS, FeatureUsageTracker
 from utils.metrics_exporter import MetricsExporter
 from utils.email_sender import send_monthly_metrics_email
 from utils.monthly_metrics_config import merge_monthly_metrics_recipients
-from utils.monthly_metrics_delivery import build_operations_workbook, split_metrics_recipients
+from utils.monthly_metrics_delivery import split_metrics_recipients
 from src.database.db_init import db
+from src.database.report_metrics import load_report
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -72,7 +72,7 @@ class MonthlyMetricsScheduler:
                 
                 logger.info(f"[MONTHLY METRICS] Generating metrics report for {days_in_month} days ({month_name})...")
                 
-                if not await self._deliver_report(days_in_month, month_name):
+                if not await self._deliver_report(now, month_name):
                     return False
                 
                 logger.info("[MONTHLY METRICS] Email report sent successfully")
@@ -92,7 +92,7 @@ class MonthlyMetricsScheduler:
             traceback.print_exc()
             return False
     
-    async def _deliver_report(self, days: int, month_name: str) -> bool:
+    async def _deliver_report(self, report_at: datetime, month_name: str) -> bool:
         full_recipients, operations_recipients = split_metrics_recipients(
             self.metrics_email, OPERATIONS_REPORT_RECIPIENT
         )
@@ -100,20 +100,21 @@ class MonthlyMetricsScheduler:
             logger.error("[MONTHLY METRICS] No report recipients configured")
             return False
 
+        days = report_at.day
+        report = await load_report(db.db_path, days=days, as_of=report_at)
+        exporter = MetricsExporter(db)
         delivered = True
-        for recipients, operations_only in (
-            (full_recipients, False),
-            (operations_recipients, True),
+        for recipients, include_transitions in (
+            (full_recipients, True),
+            (operations_recipients, False),
         ):
             if not recipients:
                 continue
-            label = "operations" if operations_only else "full"
+            label = "full" if include_transitions else "operations"
             try:
-                if operations_only:
-                    daily_usage = await FeatureUsageTracker(db.db_path).get_daily(days=days)
-                    excel_data = build_operations_workbook(daily_usage, FEATURE_USAGE_COLUMNS)
-                else:
-                    excel_data = await MetricsExporter(db).export_comprehensive_metrics(days=days)
+                excel_data = await exporter.export_comprehensive_metrics(
+                    days=days, report=report, include_transitions=include_transitions,
+                )
                 if not excel_data:
                     logger.error("[MONTHLY METRICS] Failed to generate %s Excel report", label)
                     delivered = False
@@ -122,7 +123,7 @@ class MonthlyMetricsScheduler:
                     excel_data=excel_data,
                     month_name=f"{month_name} [{self.metrics_source_name}]",
                     metrics_recipient=recipients,
-                    operations_only=operations_only,
+                    operations_only=False,
                 ):
                     logger.error("[MONTHLY METRICS] Failed to send %s email report", label)
                     delivered = False
@@ -221,7 +222,7 @@ class MonthlyMetricsScheduler:
             
             logger.info(f"[MONTHLY METRICS] FORCE SEND: Generating report for current period ({current_day} days)...")
             
-            if await self._deliver_report(current_day, month_name):
+            if await self._deliver_report(now, month_name):
                 logger.info("[MONTHLY METRICS] FORCE SEND: Email sent successfully (data NOT cleared)")
                 return True
             else:

@@ -2931,11 +2931,6 @@ async def export_metrics(message: Message):
     loading_msg = await message.answer("⏳ Формирую отчет по метрикам...")
     
     try:
-        # Обновляем все метрики перед экспортом
-        await db.update_daily_metrics()
-        await db.update_quality_metrics()
-        await db.update_system_metrics()
-        
         exporter = MetricsExporter(db)
         excel_data = await exporter.export_comprehensive_metrics(days=30)
         

@@ -23,6 +23,7 @@ from collections import defaultdict
 import logging
 
 from bot.handlers.ultimate_classifier import ultimate_classifier
+from bot.handlers.catalogue_routing import catalogue_names
 from bot.handlers.content import create_gallery_keyboard, create_blanks_keyboard
 from bot.handlers.query_processing.query_preprocessing import expand_query_with_abbreviations
 from bot.handlers.query_processing.animal_filter import animal_filter
@@ -380,7 +381,7 @@ async def cleanup_old_search_results(
         await state.update_data(**{k: None for k in to_delete})
 
 
-def create_mock_message(original_message, text: str):
+def create_mock_message(original_message, text: str, *, from_user=None):
     """
     Создает полнофункциональный mock сообщение
     
@@ -392,7 +393,8 @@ def create_mock_message(original_message, text: str):
     class MockMessage:
         def __init__(self):
             self.text = text
-            self.from_user = original_message.from_user
+            # A callback's message belongs to the bot; the click belongs to its sender.
+            self.from_user = original_message.from_user if from_user is None else from_user
             self.chat = original_message.chat
             self.message_id = getattr(original_message, 'message_id', None)
             self.bot = bot
@@ -924,37 +926,9 @@ async def handle_universal_search(message: Message, state: FSMContext):
         return
     
     # ============================================================
-    # ПРИОРИТЕТ 2: Проверка на явный общий вопрос
-    # ============================================================
+    # Чистый код не требует обращения к модели.
     
-    # Проверяем, является ли это явным вопросом
-    is_obvious_question = (
-        text.strip().endswith('?') or 
-        any(text_lower.startswith(q + ' ') or f' {q} ' in text_lower for q in [
-            'как', 'что', 'где', 'когда', 'почему', 'зачем', 
-            'какой', 'какая', 'какие', 'можно ли', 'нужно ли',
-            'должен ли', 'следует ли', 'сколько'
-        ])
-    )
-    
-    has_question_keywords = any(keyword in text_lower for keyword in GENERAL_QUESTION_KEYWORDS)
-    
-    # Если это явный вопрос ИЛИ содержит вопросительные слова
-    if is_obvious_question or has_question_keywords:
-        logger.info(f"[PRE-CHECK] General question with context detected: {text}")
-        
-        expanded_query = expand_query_with_abbreviations(text)
-        await db.add_request_stat(
-            user_id=user_id, request_type="question", request_text=text
-        )
-        await handle_general_question(message, state, text)
-        return
-    
-    # ============================================================
-    # ПРИОРИТЕТ 3: Проверка на код теста (ТОЛЬКО если нет вопросительного контекста)
-    # ============================================================
-    
-    if is_test_code_pattern(text):
+    if is_test_code_pattern(text) and catalogue_names.pure_code(text):
         logger.info(f"[PRE-CHECK] Pure test code pattern detected: {text}")
         expanded_query = expand_query_with_abbreviations(text)
         
@@ -976,29 +950,11 @@ async def handle_universal_search(message: Message, state: FSMContext):
         return
 
     # ============================================================
-    # ПРИОРИТЕТ 4: Классификация через ML
-    # ============================================================
-
+    # Остальной текст сначала классифицирует модель.
     expanded_query = expand_query_with_abbreviations(text)
-
-    # Классификация запроса
-    query_type, confidence, metadata = await ultimate_classifier.classify_with_certainty(expanded_query)
-
-    # ============================================================
-    # FIX: Агрессивное исправление для коротких медицинских терминов
-    # ============================================================
-    
-    # Если запрос короткий (1-3 слова) и не содержит явных вопросительных слов,
-    # принудительно считаем его поиском по названию, независимо от того, что сказал классификатор
-    words = text.split()
-    is_short_query = len(words) <= 0
-    has_no_question_words = not any(word in text_lower for word in ['как', 'что', 'где', 'когда', 'почему', 'зачем', 'сколько', '?'])
-    
-    if is_short_query and has_no_question_words:
-        logger.info(f"[FORCE NAME] Short query without question words: '{text}' -> forcing name search")
-        query_type = "name"
-        confidence = 0.9
-        metadata = {"method": "forced_name_search", "reason": "short_query_without_questions"}
+    query_type, confidence, metadata = await catalogue_names.resolve(
+        text, ultimate_classifier, db.test_processor.vector_store
+    )
 
     # Сохраняем информацию о классификации
     await state.update_data(
@@ -1011,7 +967,7 @@ async def handle_universal_search(message: Message, state: FSMContext):
     )
 
     logger.info(
-        f"[CLASSIFIER] Query: '{text}' | Type: {query_type} | "
+        f"[CLASSIFIER] Type: {query_type} | "
         f"Confidence: {confidence:.2f} | Method: {metadata.get('method', 'unknown')}"
     )
 
@@ -1081,13 +1037,13 @@ async def handle_recover_search(callback: CallbackQuery, state: FSMContext):
         )
         return
     
-    logger.info(f"[STATE_RECOVERY] Executing saved search for user {callback.from_user.id}: {search_query}")
+    logger.info("[STATE_RECOVERY] Executing saved search")
     
     # Очищаем сохраненный запрос
     await state.update_data(pending_search_query=None)
     
     # Создаем mock сообщение и обрабатываем как обычный запрос
-    mock_msg = create_mock_message(callback.message, search_query)
+    mock_msg = create_mock_message(callback.message, search_query, from_user=callback.from_user)
     await handle_universal_search(mock_msg, state)
 
 @questions_router.callback_query(F.data == "new_search")
@@ -1149,7 +1105,7 @@ async def handle_confirm_search_callback(callback: CallbackQuery, state: FSMCont
             reply_markup=get_dialog_kb()
         )
 
-        mock_msg = create_mock_message(callback.message, original_query)
+        mock_msg = create_mock_message(callback.message, original_query, from_user=callback.from_user)
 
         if query_type == "code":
             await state.set_state(QuestionStates.waiting_for_code)
@@ -1174,7 +1130,7 @@ async def handle_confirm_search_callback(callback: CallbackQuery, state: FSMCont
         await state.set_state(QuestionStates.clarifying_search)
 
         original_query = classification.get("original_query", "")
-        mock_msg = create_mock_message(callback.message, original_query)
+        mock_msg = create_mock_message(callback.message, original_query, from_user=callback.from_user)
         
         await _clarify_with_llm(
             mock_msg, state,
@@ -1214,7 +1170,7 @@ async def handle_clarify_search_callback(callback: CallbackQuery, state: FSMCont
         reply_markup=get_dialog_kb()
     )
 
-    mock_msg = create_mock_message(callback.message, original_query)
+    mock_msg = create_mock_message(callback.message, original_query, from_user=callback.from_user)
 
     if search_type == "code":
         await state.set_state(QuestionStates.waiting_for_code)
@@ -3308,83 +3264,9 @@ async def _process_confident_query(
     user_id = message.from_user.id
     expanded_query = expand_query_with_abbreviations(text)
     
-    # ============================================================
-    # FIX: Улучшенная проверка для общих вопросов с аббревиатурами
-    # ============================================================
-    
-    text_lower = text.lower()
-    
-    # Проверяем наличие вопросительных слов
-    has_general_keywords = any(keyword in text_lower for keyword in GENERAL_QUESTION_KEYWORDS)
-    
-    # Проверяем наличие ЯВНЫХ кодов тестов (AN123, 1234ABC и т.п.)
-    has_explicit_test_code = bool(re.search(
-        r'\b[AА][NН]\d+[A-ZА-Я\-]*\b|\b\d{2,4}[A-ZА-Я\-]+\b', 
-        text, 
-        re.IGNORECASE
-    ))
-    
-    # Проверяем, является ли это вопросом (начинается с вопросительного слова или содержит '?')
-    is_question = text.strip().endswith('?') or any(
-        text_lower.startswith(q) for q in ['как', 'что', 'где', 'когда', 'почему', 'зачем', 'какой', 'какая', 'какие']
-    )
-    
-    # Определяем, содержит ли запрос ТОЛЬКО аббревиатуру (без контекста)
-    # Убираем вопросительные слова и знаки препинания
-    clean_text = text_lower
-    for keyword in GENERAL_QUESTION_KEYWORDS:
-        clean_text = clean_text.replace(keyword, '')
-    clean_text = re.sub(r'[^\w\s]', '', clean_text).strip()
-    
-    # Если после очистки осталось мало слов - это может быть просто код
-    words_after_cleanup = [w for w in clean_text.split() if len(w) > 1]
-    is_short_query = len(words_after_cleanup) <= 2
-    
-    # ============================================================
-    # ЛОГИКА ПЕРЕОПРЕДЕЛЕНИЯ НА ОБЩИЙ ВОПРОС
-    # ============================================================
-    
-    should_be_general = False
-    
-    # Случай 1: Вопросительные слова + нет явного кода + это вопрос
-    if has_general_keywords and not has_explicit_test_code and is_question:
-        should_be_general = True
-        logger.info(f"[CLASSIFICATION] General question with keywords detected: {text}")
-    
-    # Случай 2: Расширенный запрос сильно отличается от оригинала (аббревиатура была расширена)
-    # И при этом есть контекст вопроса
-    elif expanded_query != text and len(expanded_query) > len(text) * 1.5 and has_general_keywords:
-        should_be_general = True
-        logger.info(f"[CLASSIFICATION] Abbreviation in general question detected: '{text}' -> '{expanded_query}'")
-    
-    # Случай 3: Это НЕ короткий запрос и есть вопросительные слова
-    elif not is_short_query and (has_general_keywords or is_question):
-        should_be_general = True
-        logger.info(f"[CLASSIFICATION] Complex general question detected: {text}")
-    
-    # Применяем переопределение
-    if should_be_general:
-        logger.info(f"[CLASSIFICATION] Overriding '{query_type}' to 'general' for: {text}")
-        await db.add_request_stat(
-            user_id=user_id, request_type="question", request_text=text
-        )
-        await handle_general_question(message, state, text)
-        return
-    
-    # ============================================================
-    # ОРИГИНАЛЬНАЯ ЛОГИКА ПРОДОЛЖАЕТСЯ
-    # ============================================================
-    
-    # Проверка на профили
-    profile_keywords = ['профили', 'профиль', 'комплексы', 'комплекс', 'панели', 'панель']
-    if any(keyword in text.lower() for keyword in profile_keywords):
-        query_type = "profile"
-        logger.info(f"[PROFILE] Detected profile keywords in: {text}")
-
-    # Маршрутизация
     if query_type == "code":
         await state.set_state(QuestionStates.waiting_for_code)
-        await handle_code_search_with_text(message, state, expanded_query)
+        await handle_code_search_with_text(message, state, metadata.get("catalogue_code", expanded_query))
     elif query_type in ("name", "profile"):
         await state.set_state(QuestionStates.waiting_for_name)
         await handle_name_search_with_text(message, state, expanded_query)

@@ -12,6 +12,8 @@ from utils.monthly_metrics_config import merge_monthly_metrics_recipients
 def load_scheduler_with_fake_dependencies():
     db_init = ModuleType("src.database.db_init")
     db_init.db = SimpleNamespace(db_path="unused-test-db.sqlite3")
+    reports = ModuleType("src.database.report_metrics")
+    reports.load_report = AsyncMock()
     email_sender = ModuleType("utils.email_sender")
     email_sender.send_monthly_metrics_email = AsyncMock(return_value=True)
     metrics_exporter = ModuleType("utils.metrics_exporter")
@@ -21,6 +23,7 @@ def load_scheduler_with_fake_dependencies():
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {
         "src.database.db_init": db_init,
+        "src.database.report_metrics": reports,
         "utils.email_sender": email_sender,
         "utils.metrics_exporter": metrics_exporter,
     }):
@@ -61,18 +64,17 @@ class MonthlyMetricsAudienceTests(unittest.IsolatedAsyncioTestCase):
         self.scheduler = scheduler_module.MonthlyMetricsScheduler()
         self.scheduler.metrics_email = "full@example.test; OPERATIONS@ai-agentix.by"
         self.scheduler.metrics_source_name = "X-Lab"
-        self.full_export = AsyncMock(return_value=b"full")
-        self.daily = AsyncMock(return_value=[{"date": "2026-11-29", "total_clicks": 5}])
-        self.operations_export = Mock(return_value=b"operations")
+        self.report = {"feature_usage": [{"feature": "Меню", "clicks": 5}]}
+        self.load_report = AsyncMock(return_value=self.report)
+        self.export = AsyncMock(side_effect=lambda **kw: b"full" if kw["include_transitions"] else b"ops")
         self.send = AsyncMock(return_value=True)
         self.clock = Mock()
         self.clock.now.return_value = datetime(2026, 11, 29, 23, 55)
         patches = patch.multiple(
             scheduler_module,
             datetime=self.clock,
-            MetricsExporter=Mock(return_value=SimpleNamespace(export_comprehensive_metrics=self.full_export)),
-            FeatureUsageTracker=Mock(return_value=SimpleNamespace(get_daily=self.daily)),
-            build_operations_workbook=self.operations_export,
+            MetricsExporter=Mock(return_value=SimpleNamespace(export_comprehensive_metrics=self.export)),
+            load_report=self.load_report,
             send_monthly_metrics_email=self.send,
         )
         patches.start()
@@ -80,21 +82,19 @@ class MonthlyMetricsAudienceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduled_delivery_sends_each_audience_only_its_workbook(self):
         self.assertTrue(await self.scheduler.check_and_send_metrics())
-        self.full_export.assert_awaited_once_with(days=29)
-        self.daily.assert_awaited_once_with(days=29)
-        self.operations_export.assert_called_once_with(
-            self.daily.return_value, scheduler_module.FEATURE_USAGE_COLUMNS,
-        )
+        self.clock.now.assert_called_once_with()
+        self.load_report.assert_awaited_once_with("unused-test-db.sqlite3", days=29, as_of=self.clock.now.return_value)
+        scheduler_module.MetricsExporter.assert_called_once_with(scheduler_module.db)
+        self.assertEqual(self.export.await_count, 2)
+        for request in self.export.await_args_list:
+            self.assertIs(request.kwargs["report"], self.report)
+            self.assertEqual(request.kwargs["days"], 29)
         self.assertEqual(self.send.await_count, 2)
-        full, operations = (request.kwargs for request in self.send.await_args_list)
-        self.assertEqual(full, {
-            "excel_data": b"full", "month_name": "Ноябрь 2026 [X-Lab]",
-            "metrics_recipient": "full@example.test", "operations_only": False,
-        })
-        self.assertEqual(operations, {
-            "excel_data": b"operations", "month_name": "Ноябрь 2026 [X-Lab]",
-            "metrics_recipient": "OPERATIONS@ai-agentix.by", "operations_only": True,
-        })
+        for address, attachment in (("full@example.test", b"full"), ("OPERATIONS@ai-agentix.by", b"ops")):
+            self.send.assert_any_await(
+                excel_data=attachment, month_name="Ноябрь 2026 [X-Lab]",
+                metrics_recipient=address, operations_only=False,
+            )
         self.clock.now.return_value = datetime(2026, 11, 30, 23, 55)
         self.assertFalse(await self.scheduler.check_and_send_metrics())
         self.assertEqual(self.send.await_count, 2)
@@ -102,14 +102,15 @@ class MonthlyMetricsAudienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_force_send_does_not_create_or_send_a_full_workbook_for_operations_only(self):
         self.scheduler.metrics_email = "operations@ai-agentix.by"
         self.assertTrue(await self.scheduler.force_send_now())
-        self.full_export.assert_not_awaited()
+        self.load_report.assert_awaited_once_with("unused-test-db.sqlite3", days=29, as_of=self.clock.now.return_value)
+        self.export.assert_awaited_once_with(days=29, report=self.report, include_transitions=False)
         self.send.assert_awaited_once_with(
-            excel_data=b"operations", month_name="Ноябрь 2026 (тестовая отправка) [X-Lab]",
-            metrics_recipient="operations@ai-agentix.by", operations_only=True,
+            excel_data=b"ops", month_name="Ноябрь 2026 (тестовая отправка) [X-Lab]",
+            metrics_recipient="operations@ai-agentix.by", operations_only=False,
         )
 
     async def test_operations_failure_does_not_send_full_workbook_to_operations(self):
-        self.operations_export.side_effect = ValueError("bad input")
+        self.export.side_effect = [b"full", ValueError("bad input")]
         self.assertFalse(await self.scheduler.check_and_send_metrics())
         self.send.assert_awaited_once_with(
             excel_data=b"full", month_name="Ноябрь 2026 [X-Lab]",
