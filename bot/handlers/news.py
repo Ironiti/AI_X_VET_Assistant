@@ -144,7 +144,7 @@ async def upload_stoplist_instruction_video(message: Message, state: FSMContext)
     await message.answer(
         "🎥 <b>Видео-инструкция: стоп-лист</b>\n\n"
         "Отправьте видео (MP4) или GIF.\n"
-        "После загрузки бот будет показывать это видео, когда пользователь спрашивает про стоп-лист.",
+        "Бот покажет ролик только по прямой просьбе, например «Пришли видео по стоп-листу».",
         parse_mode="HTML",
         reply_markup=ReplyKeyboardMarkup(
             keyboard=[[KeyboardButton(text="🔙 Отмена")]],
@@ -160,7 +160,7 @@ async def upload_blanks_instruction_video(message: Message, state: FSMContext):
     await message.answer(
         "🎥 <b>Видео-инструкция: бланки</b>\n\n"
         "Отправьте видео (MP4) или GIF.\n"
-        "После загрузки бот будет показывать это видео, когда пользователь спрашивает про бланки/формы.",
+        "Бот покажет ролик только по прямой просьбе, например «Пришли видео по бланкам».",
         parse_mode="HTML",
         reply_markup=ReplyKeyboardMarkup(
             keyboard=[[KeyboardButton(text="🔙 Отмена")]],

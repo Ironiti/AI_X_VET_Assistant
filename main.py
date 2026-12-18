@@ -152,7 +152,7 @@ async def main():
         logger.info("[INFO] Starting bot polling...")
         
         # Удаляем вебхук и начинаем polling
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
         
         # Запускаем бота
         await dp.start_polling(bot)

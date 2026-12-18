@@ -13,6 +13,74 @@ from bot.keyboards import (
 
 content_router = Router()
 
+
+async def send_dialog_content(message, action, item=None, *, choices=None):
+    if action == "stoplist":
+        from bot.handlers.news import show_stoplist
+        await show_stoplist(message)
+        return
+    gallery = action == "gallery"
+    if item is None and not choices:
+        await (show_gallery if gallery else show_blanks)(message)
+        return
+    if not await db.get_user(message.from_user.id):
+        await message.answer("Для использования этой функции необходимо пройти регистрацию. Используйте /start")
+        return
+    if choices:
+        keyboard = create_gallery_keyboard if gallery else create_blanks_keyboard
+        await message.answer("Выберите нужный вариант:", reply_markup=keyboard(choices))
+        return
+    get_item = db.get_gallery_item if gallery else db.get_blank_document
+    current = await get_item(item["id"])
+    if not current or current["title"] != item["title"] or not current.get("file_id"):
+        await message.answer("Этот материал сейчас недоступен.")
+        return
+    await (_send_gallery_photo if gallery else _send_blank_file)(message, current)
+
+
+async def _send_gallery_photo(message, item):
+    caption = f"📌 <b>{html.escape(item['title'])}</b>"
+    if item.get('description'):
+        caption += f"\n\n📝 {html.escape(item['description'])}"
+
+    back_keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="◀️ Назад к галерее", callback_data="back_to_gallery")],
+            [InlineKeyboardButton(text="🔙 Закрыть всё", callback_data="close_gallery_and_photo")]
+        ]
+    )
+
+    await message.answer_photo(
+        photo=item['file_id'],
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=back_keyboard
+    )
+
+
+async def _send_blank_file(message, blank):
+    # Формируем caption
+    caption = f"📄 <b>{html.escape(blank['title'])}</b>"
+    if blank.get('description'):
+        caption += f"\n\n📝 {html.escape(blank['description'])}"
+
+    # Кнопки навигации
+    back_keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="◀️ Назад к списку", callback_data="back_to_blanks")],
+            [InlineKeyboardButton(text="🔙 Закрыть всё", callback_data="close_blanks_and_doc")]
+        ]
+    )
+
+    # Отправляем документ с навигацией
+    await message.answer_document(
+        document=blank['file_id'],
+        caption=caption,
+        parse_mode="HTML",
+        reply_markup=back_keyboard
+    )
+
+
 # ============================================================
 # ГАЛЕРЕЯ ПРОБИРОК - ПОКАЗ ПОЛЬЗОВАТЕЛЯМ
 # ============================================================
@@ -75,28 +143,12 @@ async def show_gallery_item(callback: CallbackQuery):
             await callback.answer("Элемент не найден", show_alert=True)
             return
         
-        caption = f"📌 <b>{html.escape(item['title'])}</b>"
-        if item.get('description'):
-            caption += f"\n\n📝 {html.escape(item['description'])}"
-        
-        back_keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="◀️ Назад к галерее", callback_data="back_to_gallery")],
-                [InlineKeyboardButton(text="🔙 Закрыть всё", callback_data="close_gallery_and_photo")]
-            ]
-        )
-        
         try:
             await callback.message.delete()
         except:
             pass
         
-        await callback.message.answer_photo(
-            photo=item['file_id'],
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=back_keyboard
-        )
+        await _send_gallery_photo(callback.message, item)
         
     except Exception as e:
         print(f"[ERROR] Failed to show gallery item: {e}")
@@ -208,26 +260,7 @@ async def send_blank_document(callback: CallbackQuery):
         except:
             pass
         
-        # Формируем caption
-        caption = f"📄 <b>{html.escape(blank['title'])}</b>"
-        if blank.get('description'):
-            caption += f"\n\n📝 {html.escape(blank['description'])}"
-        
-        # Кнопки навигации
-        back_keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="◀️ Назад к списку", callback_data="back_to_blanks")],
-                [InlineKeyboardButton(text="🔙 Закрыть всё", callback_data="close_blanks_and_doc")]
-            ]
-        )
-        
-        # Отправляем документ с навигацией
-        await callback.message.answer_document(
-            document=blank['file_id'],
-            caption=caption,
-            parse_mode="HTML",
-            reply_markup=back_keyboard
-        )
+        await _send_blank_file(callback.message, blank)
         
     except Exception as e:
         print(f"[ERROR] Failed to send blank document: {e}")

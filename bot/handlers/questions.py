@@ -1,5 +1,8 @@
 from bot.handlers.answer_deadlines import answer_deadline
 from bot.handlers.answer_faq import faq_reply
+from bot.handlers.dialog_intent import CONTENT, choose_action, choose_items
+from bot.handlers.content import send_dialog_content
+from bot.handlers.feedback import start_callback
 from aiogram import Router, F
 from aiogram.types import (
     Message,
@@ -100,17 +103,6 @@ LLM_TIMEOUT_SECONDS = 30
 CONFIDENCE_HIGH = 0.85
 CONFIDENCE_MEDIUM = 0.70
 
-
-# Ключевые слова для видео-инструкций
-STOPLIST_INSTRUCTION_KEYWORDS = [
-    'стоп-лист', 'стоплист', 'стоп лист'
-]
-
-BLANKS_INSTRUCTION_KEYWORDS = [
-    'бланк', 'бланки', 'форма', 'формы', 'заполнение', 'скачать бланк', 'бланк направления',
-    # часто пользователи говорят «документ/документы», имея в виду бланки
-    'документ', 'документы'
-]
 
 # Настройки логирования
 logger = logging.getLogger(__name__)
@@ -243,15 +235,6 @@ def sanitize_test_code_for_display(test_code: str) -> str:
         return test_code[:17] + "..."
     
     return test_code
-
-def _detect_instruction_media_key(text_lower: str) -> str | None:
-    """Определяет, какую видео-инструкцию показать пользователю."""
-    if any(k in text_lower for k in STOPLIST_INSTRUCTION_KEYWORDS):
-        return "instruction_stoplist"
-    if any(k in text_lower for k in BLANKS_INSTRUCTION_KEYWORDS):
-        return "instruction_blanks"
-    return None
-
 
 async def _send_instruction_media_or_placeholder(
     message: Message,
@@ -883,6 +866,30 @@ async def show_gallery_in_dialog(message: Message, state: FSMContext):
 # ОСНОВНЫЕ ОБРАБОТЧИКИ СООБЩЕНИЙ
 # ============================================================================
 
+async def _route_dialog_action(message, state, text):
+    action = await choose_action(llm, text)
+    if action in {"instruction_stoplist", "instruction_blanks"}:
+        await db.add_request_stat(user_id=message.from_user.id, request_type="instruction_request", request_text=text)
+        await _send_instruction_media_or_placeholder(message, action, text)
+    elif action == "supply":
+        await message.answer(
+            "В X-Lab нет формы заказа расходных материалов. Вы можете заказать звонок специалиста.",
+            reply_markup=_get_callback_support_keyboard(),
+        )
+    elif action == "callback":
+        await start_callback(message, state)
+    elif action in CONTENT:
+        items = await choose_items(llm, db, action, text)
+        section = {"photo": "gallery", "document": "blank"}.get(action, action)
+        await send_dialog_content(
+            message, section, item=items[0] if len(items) == 1 else None,
+            choices=items if len(items) > 1 else None,
+        )
+    else:
+        return False
+    return True
+
+
 @questions_router.message(QuestionStates.waiting_for_search_type)
 async def handle_universal_search(message: Message, state: FSMContext):
     """Универсальный обработчик запросов - автоматически определяет тип поиска"""
@@ -893,6 +900,10 @@ async def handle_universal_search(message: Message, state: FSMContext):
     if text in ("🔙 Вернуться в главное меню", "❌ Завершить диалог"):
         return
 
+    if message.chat.id == user_id and not extract_catalogue_code_query(text):
+        if await _route_dialog_action(message, state, text):
+            return
+
     # ============================================================
     # Сохраняем флаг того, что это запрос с классификацией
     # ============================================================
@@ -901,31 +912,6 @@ async def handle_universal_search(message: Message, state: FSMContext):
         original_user_query=text
     )
 
-    # ============================================================
-    # ПРИОРИТЕТ 1: Проверка на стоп-лист/бланки/документы
-    # ============================================================
-    
-    text_lower = text.lower()
-    
-    instruction_key = _detect_instruction_media_key(text_lower)
-
-    if instruction_key:
-        logger.info(f"[PRE-CHECK] Instruction request detected: key={instruction_key}, text={text}")
-
-        await db.add_request_stat(
-            user_id=user_id,
-            request_type="instruction_request",
-            request_text=text,
-        )
-
-        await _send_instruction_media_or_placeholder(
-            message=message,
-            instruction_key=instruction_key,
-            user_question_text=text,
-        )
-        return
-    
-    # ============================================================
     # Чистый код не требует обращения к модели.
     
     if is_test_code_pattern(text) and catalogue_names.pure_code(text):
@@ -2807,27 +2793,19 @@ async def handle_general_question(
             except Exception as e:
                 logger.error(f"[METRICS] Failed to log off-topic metric: {e}")
             
-            instruction_key = _detect_instruction_media_key(question_text.lower())
-            if instruction_key:
-                await _send_instruction_media_or_placeholder(
-                    message=message,
-                    instruction_key=instruction_key,
-                    user_question_text=question_text,
-                )
-            else:
-                # Обычный off-topic ответ
-                await message.answer(
-                    f"🔍 <b>Этот вопрос не относится к лабораторной диагностике</b>\n\n"
-                    f"❓ <i>Ваш вопрос:</i> \"{html.escape(question_text[:200])}{'...' if len(question_text) > 200 else ''}\"\n\n"
-                    "🩺 <b>Я специализируюсь на:</b>\n"
-                    "• Лабораторных тестах и анализах\n"
-                    "• Преаналитических требованиях\n"
-                    "• Контейнерах для биоматериалов\n"
-                    "• Подготовке пациентов к исследованиям\n\n"
-                    "💡 <b>Для других вопросов обратитесь к специалисту:</b>",
-                    parse_mode="HTML",
-                    reply_markup=_get_callback_support_keyboard(question_text)
-                )
+            # Обычный off-topic ответ
+            await message.answer(
+                f"🔍 <b>Этот вопрос не относится к лабораторной диагностике</b>\n\n"
+                f"❓ <i>Ваш вопрос:</i> \"{html.escape(question_text[:200])}{'...' if len(question_text) > 200 else ''}\"\n\n"
+                "🩺 <b>Я специализируюсь на:</b>\n"
+                "• Лабораторных тестах и анализах\n"
+                "• Преаналитических требованиях\n"
+                "• Контейнерах для биоматериалов\n"
+                "• Подготовке пациентов к исследованиям\n\n"
+                "💡 <b>Для других вопросов обратитесь к специалисту:</b>",
+                parse_mode="HTML",
+                reply_markup=_get_callback_support_keyboard(question_text)
+            )
             return
 
         processor = DataProcessor()
@@ -3017,26 +2995,18 @@ async def handle_general_question(
             except Exception as e:
                 logger.error(f"[METRICS] Failed to log unhelpful metric: {e}")
             
-            instruction_key = _detect_instruction_media_key(question_text.lower())
-            if instruction_key:
-                await _send_instruction_media_or_placeholder(
-                    message=message,
-                    instruction_key=instruction_key,
-                    user_question_text=question_text,
-                )
-            else:
-                # Обычный ответ о том, что информация не найдена
-                await message.answer(
-                    f"🔍 <b>Не удалось найти точный ответ в доступных источниках</b>\n\n"
-                    f"❓ <i>Ваш вопрос:</i> \"{html.escape(question_text[:200])}{'...' if len(question_text) > 200 else ''}\"\n\n"
-                    "💡 <b>Рекомендую:</b>\n"
-                    "• Позвонить специалисту для детальной консультации\n"
-                    "• Уточнить формулировку вопроса\n"
-                    "• Использовать коды тестов (например: <code>AN116</code>)\n\n"
-                    "📞 <b>Для получения точного ответа обратитесь к специалисту:</b>",
-                    parse_mode="HTML",
-                    reply_markup=_get_callback_support_keyboard(question_text)
-                )
+            # Обычный ответ о том, что информация не найдена
+            await message.answer(
+                f"🔍 <b>Не удалось найти точный ответ в доступных источниках</b>\n\n"
+                f"❓ <i>Ваш вопрос:</i> \"{html.escape(question_text[:200])}{'...' if len(question_text) > 200 else ''}\"\n\n"
+                "💡 <b>Рекомендую:</b>\n"
+                "• Позвонить специалисту для детальной консультации\n"
+                "• Уточнить формулировку вопроса\n"
+                "• Использовать коды тестов (например: <code>AN116</code>)\n\n"
+                "📞 <b>Для получения точного ответа обратитесь к специалисту:</b>",
+                parse_mode="HTML",
+                reply_markup=_get_callback_support_keyboard(question_text)
+            )
             return
 
         # 8. Обработка успешного ответа
