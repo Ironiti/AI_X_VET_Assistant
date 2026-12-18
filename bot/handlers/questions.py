@@ -23,7 +23,7 @@ from collections import defaultdict
 import logging
 
 from bot.handlers.ultimate_classifier import ultimate_classifier
-from bot.handlers.catalogue_routing import catalogue_names
+from bot.handlers.catalogue_routing import catalogue_names, question_documents, extract_catalogue_code_query
 from bot.handlers.content import create_gallery_keyboard, create_blanks_keyboard
 from bot.handlers.query_processing.query_preprocessing import expand_query_with_abbreviations
 from bot.handlers.query_processing.animal_filter import animal_filter
@@ -946,7 +946,7 @@ async def handle_universal_search(message: Message, state: FSMContext):
         )
         
         await state.set_state(QuestionStates.waiting_for_code)
-        await handle_code_search_with_text(message, state, expanded_query)
+        await handle_code_search_with_text(message, state, text)
         return
 
     # ============================================================
@@ -2053,7 +2053,11 @@ async def handle_code_search_with_text(
     search_text: str
 ):
     """Wrapper для поиска по коду"""
-    await _handle_code_search_internal(message, state, search_text)
+    code = extract_catalogue_code_query(search_text)
+    if code is None:
+        await handle_general_question(message, state, search_text)
+        return
+    await _handle_code_search_internal(message, state, code)
 
 
 async def _handle_code_search_internal(
@@ -2765,6 +2769,7 @@ async def handle_general_question(
     # Засекаем время начала для метрик
     import time
     start_time = time.time()
+    animation_task = gif_msg = None
 
     if LOADING_GIF_ID:
         try:
@@ -2829,8 +2834,7 @@ async def handle_general_question(
         processor.load_vector_store()
         
         # 2. Поиск релевантных тестов
-        relevant_docs = processor.search_test(query=question_text, top_k=50)
-        relevant_tests = [doc for doc, score in relevant_docs if score > 0.3]
+        relevant_tests = question_documents(processor, question_text, 50)
         
         # 3. Если нет результатов и вопрос сложный
         question_words = len(question_text.split())
@@ -3266,7 +3270,7 @@ async def _process_confident_query(
     
     if query_type == "code":
         await state.set_state(QuestionStates.waiting_for_code)
-        await handle_code_search_with_text(message, state, metadata.get("catalogue_code", expanded_query))
+        await handle_code_search_with_text(message, state, metadata.get("catalogue_code", text))
     elif query_type in ("name", "profile"):
         await state.set_state(QuestionStates.waiting_for_name)
         await handle_name_search_with_text(message, state, expanded_query)

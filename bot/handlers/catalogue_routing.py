@@ -79,6 +79,57 @@ def _short_title(text):
     return " ".join(re.sub(r"\([^()]*\)", " ", text).split()).strip(" ,.-")
 
 
+def extract_catalogue_code_query(text: str | None) -> str | None:
+    """Accept a whole code query; never normalize prose or a long order ID."""
+    if not text:
+        return None
+    # Some catalogue entries store several explicit codes in one comma-separated key.
+    if ',' in text:
+        parts = [part.strip() for part in text.split(',')]
+        if all(re.fullmatch(r'[aа][nн]\s*\d+[a-zа-яё0-9-]*\*?', part, re.IGNORECASE)
+               for part in parts):
+            return ','.join(re.sub(r'^[AА][NН]', 'AN', re.sub(r'\s+', '', part).upper())
+                            for part in parts)
+    match = re.fullmatch(
+        r'\s*(?:(?:покажи|показать|найди|найти|ищи|открой|открыть)\s+)?'
+        r'(?:(?:карточк[ау]|описание)\s+)?'
+        r'(?:(?:код|тест[а]?|анализ[а]?|исследование|исследования)\s*[:№]?\s*)?'
+        r'(?P<code>(?:[aа][nн]\s*\d+[a-zа-яё0-9-]*|\d{1,4}[a-zа-яё-]*)\*?)'
+        r'\s*[.!?]?\s*', text, re.IGNORECASE)
+    if not match:
+        return None
+    code = re.sub(r'\s+', '', match.group('code')).upper()
+    code = re.sub(r'^[AА][NН]', 'AN', code)
+    return 'AN' + code if code[0].isdigit() else code
+
+
+_MENTION = re.compile(r"(?<!\w)[aа][nн]\s*\d+[a-zа-яё\d-]*\*?(?!\w)", re.I)
+
+
+def extract_mentioned_test_codes(text):
+    """Only explicit AN tokens, never bare numbers such as volumes or order IDs."""
+    codes = []
+    for match in _MENTION.finditer(text):
+        code = "AN" + match.group()[2:].lstrip().upper()
+        if code not in codes:
+            codes.append(code)
+            if len(codes) == 5:
+                break
+    return codes
+
+
+def question_documents(processor, text, top_k):
+    """An explicit code is an exact constraint, not a similarity-search hint."""
+    codes = extract_mentioned_test_codes(text)
+    if not codes:
+        return [doc for doc, score in processor.search_test(query=text, top_k=top_k) if score > 0.3]
+    docs = []
+    for code in codes:
+        hits = processor.search_test(filter_dict={"test_code": code}, top_k=1)
+        docs.extend(doc for doc, _ in hits if str(doc.metadata.get("test_code", "")).upper() == code)
+    return docs
+
+
 class CatalogueNames:
     @staticmethod
     def pure_code(text):
@@ -144,6 +195,17 @@ class CatalogueNames:
                 await self.match(candidate, store)
                 if candidate in self._codes:
                     return "code", 1.0, {"method": "catalogue_code", "catalogue_code": candidate}
+        if _MENTION.search(text) and not self.pure_code(text):
+            # Keep code commands intact. A code plus prose is a question, even
+            # when the classifier confidently guessed a name, profile or code.
+            remainder = " ".join(re.sub(r"[^\w\s]", " ", _MENTION.sub(" ", text)).lower().split())
+            if remainder and not re.fullmatch(
+                r"(?:(?:покажи|показать|найди|найти|ищи|открой|открыть)\s*)?"
+                r"(?:(?:карточк[ау]|описание)\s*)?(?:код|теста?|анализа?|исследовани[ея])?", remainder
+            ):
+                if self.has_context(text) or "?" in text or len(remainder.split()) > 1:
+                    return "general", 0.95, {"method": "question_about_code"}
+                return "general", 0.8, {"method": "mixed_code"}
         if confident:
             if kind != "code" or self.pure_code(text):
                 return kind, confidence, info
