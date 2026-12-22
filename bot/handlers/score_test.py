@@ -1,4 +1,5 @@
-from langchain.schema import SystemMessage, Document
+import logging
+from langchain.schema import SystemMessage, HumanMessage, Document
 from typing import Optional, List, Tuple
 from fuzzywuzzy import fuzz
 from src.data_vectorization import DataProcessor
@@ -13,6 +14,7 @@ from src.database.db_init import db
 
 # Инициализируем один раз при загрузке модуля
 morph = pymorphy3.MorphAnalyzer()
+logger = logging.getLogger(__name__)
 
 
 def calculate_fuzzy_score(query: str, test_code: str, test_name: str = "") -> float:
@@ -532,8 +534,8 @@ async def original_select_best_match(
     query: str, docs: list[tuple[Document, float]]
 ) -> list[Document]:
     """Select best matching tests using LLM from multiple options."""
-    if len(docs) == 1:
-        return [docs[0][0]]
+    if not docs:
+        return []
 
     cleaned_query, query_department = extract_and_remove_department_from_query(query)
 
@@ -567,7 +569,7 @@ async def original_select_best_match(
     
 
 
-    if len(filtered_docs) == 1:
+    if len(filtered_docs) == 1 and filtered_docs[0][0].metadata["test_name"].casefold() == query.strip().casefold():
         return [filtered_docs[0][0]]
 
     options = "\n".join(
@@ -591,7 +593,6 @@ async def original_select_best_match(
 
     
         ## КОНТЕКСТ:
-        Пользователь ищет: исходный запрос: "{query}" запрос дополненный аббревиатурами нами: {cleaned_query}
         Необходимо выбрать наиболее релевантные лабораторные тесты из предложенных вариантов.
 
 
@@ -606,7 +607,7 @@ async def original_select_best_match(
         - Соответствие аббревиатур
 
         ### 3. СТАТИСТИЧЕСКАЯ УВЕРЕННОСТЬ (ДОПОЛНИТЕЛЬНЫЙ ФАКТОР):
-        - Учитывать score как дополнительный показатель, но не как основной критерий
+        - score — расстояние: меньше означает ближе. Это дополнительный, не основной критерий.
 
         ## ИСКЛЮЧЕНИЯ
         - для ОАМ общий анализ мочи выводить только AN116
@@ -624,38 +625,39 @@ async def original_select_best_match(
         - Тесты не с совпадающим биоматериалом, если он присутствует в запросе
 
         ## ФОРМАТ ОТВЕТА:
-        Верните ТОЛЬКО номера выбранных вариантов (1-{len(docs)}) через запятую.
+        Верните ТОЛЬКО номера выбранных вариантов (1-{len(filtered_docs)}) через запятую.
         Не добавляйте пояснений, текста или форматирования.
 
         ## ВАРИАНТЫ ДЛЯ АНАЛИЗА:
         {options}
 
-        ## ЗАПРОС ПОЛЬЗОВАТЕЛЯ: исходный запрос: "{query}" запрос дополненный аббревиатурами нами: {cleaned_query}
-
-        Верните номера наиболее релевантных тестов по порядку релевантности:
+        Верните номера наиболее релевантных тестов по порядку релевантности.
         """
-        
+    # Gemini ожидает отдельное пользовательское сообщение, а не только инструкцию.
+    messages = [
+        SystemMessage(content=prompt),
+        HumanMessage(content=f"Запрос: {query}\nС расшифровкой сокращений: {cleaned_query}"),
+    ]
     try:
-            response = await llm.agenerate([[SystemMessage(content=prompt)]], seed = 42)
-            selected = response.generations[0][0].text.strip()
+        response = await llm.agenerate([messages], seed=42)
+        selected = response.generations[0][0].text.strip()
+    except Exception as exc:
+        logger.warning(
+            "[NAME_SEARCH] Selection failed: %s status=%s request_id=%s",
+            type(exc).__name__, getattr(exc, "status_code", None), getattr(exc, "request_id", None),
+        )
+        return []
 
-            if not selected:
-                return [filtered_docs[0][0]]
+    # Не подставляем первый документ при пустом, частичном или неверном ответе.
+    numbers = [part.strip() for part in selected.split(",")]
+    if not all(re.fullmatch(r"[1-9][0-9]{0,5}", n) and int(n) <= len(filtered_docs) for n in numbers):
+        logger.warning("[NAME_SEARCH] Invalid selection for %d candidates", len(filtered_docs))
+        return []
 
-            selected_indices = []
-            for num in selected.split(","):
-                num = num.strip()
-                if num.isdigit() and 1 <= int(num) <= len(filtered_docs):
-                    selected_indices.append(int(num) - 1)
-
-            if not selected_indices:
-                return [filtered_docs[0][0]]
-
-            selected_docs = [filtered_docs[i][0] for i in selected_indices]
-            return selected_docs
-
-    except Exception:
-        return [filtered_docs[0][0]]
+    exact = [i for i, (doc, _) in enumerate(filtered_docs)
+             if doc.metadata["test_name"].strip().casefold() == query.strip().casefold()]
+    indices = dict.fromkeys(exact + [int(n) - 1 for n in numbers])
+    return [filtered_docs[i][0] for i in indices]
 
 def generate_test_code_variants(text: str) -> list[str]:
     """Генерирует различные варианты написания кода теста с учетом взаимозаменяемости 0 и О."""

@@ -290,7 +290,8 @@ async def _send_instruction_media_or_placeholder(
 
 def _rerank_hits_by_query(hits: List[Tuple[Document, float]], query: str) -> List[Tuple[Document, float]]:
     """Перераспределение результатов на основе соответствия запросу"""
-    hits.sort(key=lambda x: x[1], reverse=True)
+    # Chroma возвращает расстояние: ближайшие карточки идут первыми.
+    hits.sort(key=lambda x: x[1])
     return hits
 
 
@@ -2508,7 +2509,9 @@ async def _handle_name_search_internal(
             # Применяем фильтр по животным
             rag_hits, animal_types = await apply_animal_filter(rag_hits, original_query)
 
-            if not rag_hits:
+            selected_docs = await select_best_match(text, rag_hits) if rag_hits else []
+            if not selected_docs:
+                selection_failed = bool(rag_hits)
                 await db.add_search_history(
                     user_id=user_id,
                     search_query=original_query,
@@ -2524,8 +2527,9 @@ async def _handle_name_search_internal(
                         request_type="name_search",
                         query_text=original_query[:500],
                         response_time=response_time,
-                        success=True,  # Бот корректно отработал
-                        has_answer=False  # Но результатов не найдено
+                        success=not selection_failed,
+                        has_answer=False,
+                        error_message="name_selection_failed" if selection_failed else None,
                     )
                 except Exception as e:
                     logger.error(f"[METRICS] Failed to log name_search metric: {e}")
@@ -2533,6 +2537,14 @@ async def _handle_name_search_internal(
                 await safe_cancel_animation(animation_task)
                 await safe_delete_message(loading_msg)
                 await safe_delete_message(gif_msg)
+
+                if selection_failed:
+                    await message.answer(
+                        "Не удалось подобрать исследование по названию. Повторите запрос позже или введите код теста.",
+                        reply_markup=get_dialog_kb(),
+                    )
+                    await state.set_state(QuestionStates.waiting_for_search_type)
+                    return
 
                 not_found_msg = f"❌ Тесты по запросу '<b>{html.escape(text)}</b>' не найдены.\n\n"
                 
@@ -2548,9 +2560,6 @@ async def _handle_name_search_internal(
 
                 await state.set_state(QuestionStates.waiting_for_search_type)
                 return
-
-            # Выбираем лучшие совпадения
-            selected_docs = await select_best_match(text, rag_hits)
 
             # Записываем статистику
             for doc in selected_docs[:1]:
@@ -2610,11 +2619,8 @@ async def _handle_name_search_internal(
             )
             
             
-            tests_only_results = [
-                item for item in simplified_results 
-                if not is_profile_test(item['metadata'].get('test_code', ''))
-            ]
             total_count = len(simplified_results)
+            first_view = "tests" if tests_count else "profiles"
 
             keyboard, total_pages, items_shown = create_paginated_keyboard(
                 simplified_results,  # Передаем ВСЕ результаты
@@ -2625,11 +2631,11 @@ async def _handle_name_search_internal(
                 tests_count=tests_count,
                 profiles_count=profiles_count,
                 total_count=total_count,
-                current_view="tests"  # Явно указываем, что показываем только тесты
+                current_view=first_view
             )
             
             # Формируем ответ
-            response = f"🔍 <b>Найдено {total_count} результаты</b>"
+            response = f"🔍 <b>Найдено результатов: {total_count}</b>"
             
             if animal_types:
                 animal_display = animal_filter.get_animal_display_names(animal_types)
@@ -2641,8 +2647,8 @@ async def _handle_name_search_internal(
                 response += ":\n\n"
             
             filtered_results = [
-                item for item in simplified_results 
-                if not is_profile_test(item['metadata'].get('test_code', ''))
+                item for item in simplified_results
+                if is_profile_test(item['metadata']['test_code']) == (first_view == "profiles")
             ]
 
             for i, item in enumerate(filtered_results[:items_shown], 1):
