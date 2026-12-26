@@ -100,7 +100,11 @@ class ReportWorkbookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clients[2], ["Дата", "DAU", "Всего запросов", "Запросов/пользователь"])
         self.assertEqual(clients[3:5], [["2026-08-03", 4, 3, 1.5], ["2026-08-02", 0, 0, None]])
         self.assertIn(["2026-08", 3, 3], clients)
-        self.assertEqual(technical[3], ["code_search", 1, 6, 0, 1])
+        self.assertEqual(technical[3][:5], ["code_search", 1, 6, 0, 1])
+        self.assertEqual(technical[2][5], "Вне специализации")
+        for kind, count, _, success, missing, off in technical[3:6]:
+            self.assertEqual(count, success + missing + off, kind)
+        self.assertEqual(technical[5][-1], 1)
         self.assertEqual(quality[3][1:], [3, "100%"])
         self.assertEqual(quality[4][1:], [1, "33%"])
         self.assertEqual(details[2], ["Дата/Время", "Пользователь", "Тип взаимодействия",
@@ -114,6 +118,44 @@ class ReportWorkbookTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, text)
         self.assertIn("Выбор из списка", text)
         self.assertIn("2026-08-03", text)
+
+    async def test_names_are_literal_in_manual_and_both_mail_exports(self):
+        report = sample_report()
+        names = ("Ида   Белова", "=2+3", "Ида Белова", "  ", "Идрис ID:1234",
+                 "Ida mail@example.org", "123456", "vk_id:12345")
+        for i in range(4):
+            report["rows"].append(dict(report["rows"][-1], id=10+i, user_id=100+i))
+        report["rows"][3]["user_id"] = 99
+        for row, name in zip(report["rows"], names):
+            row["user_name"] = name
+        report["daily"][-1]["retention"][30] = (1, 10)
+        exporter = MetricsExporter(SimpleNamespace(db_path="fake.db"))
+        with patch.dict("sys.modules", {"src.database.report_metrics": SimpleNamespace(
+                load_report=AsyncMock(return_value=report))}):
+            manual = await exporter.export_comprehensive_metrics()
+        for blob in (manual, await exporter.export_comprehensive_metrics(report=report),
+                     await exporter.export_comprehensive_metrics(report=report, include_transitions=False)):
+            tables, _, text = inspect_xlsx(blob)
+            names = [row[1] for row in tables["📋 Детали"][3:]]
+            self.assertEqual(names[:3], ["Ида Белова", "=2+3", "Ида Белова"])
+            self.assertEqual(names[4:6], ["Идрис", "Ida"])
+            self.assertTrue(all(n.startswith("Автор ") for n in names[6:]))
+            self.assertTrue(names[3].startswith("Автор "))
+            self.assertNotIn("98765432", text)
+            self.assertNotIn("mail@example.org", text)
+            retention = next(r for r in tables[SHEETS[0]] if "  • Retention 30 дней" in r)
+            self.assertEqual(retention[1], "10.0%")
+            self.assertIn("8–15%", retention[3])
+
+    async def test_retention_status_and_description_agree_at_boundary(self):
+        report = sample_report()
+        report["daily"][-1]["retention"] = {1: (7, 20), 7: (1, 5), 30: (3, 20)}
+        blob = await MetricsExporter(None).export_comprehensive_metrics(report=report)
+        tables, _, _ = inspect_xlsx(blob)
+        for label in ("1 день", "7 дней", "30 дней"):
+            row = next(r for r in tables[SHEETS[0]] if f"  • Retention {label}" in r)
+            self.assertIn("Отлично", row[2])
+            self.assertNotIn(" — норма ", row[3])
 
     async def test_only_daily_clicks_are_optional(self):
         report = sample_report()

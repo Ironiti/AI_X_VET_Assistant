@@ -83,6 +83,29 @@ class ReportTests(unittest.IsolatedAsyncioTestCase):
         for group, field in [("daily_usage","total_clicks"), ("monthly_usage","total_clicks"), ("feature_usage","clicks")]:
             self.assertEqual(sum(row[field] for row in report[group]),1)
 
+    async def test_report_uses_final_author_after_callback_recovery(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript("""
+                ALTER TABLE users ADD COLUMN name TEXT;
+                UPDATE users SET name = 'Анна' WHERE telegram_id = 1;
+                UPDATE users SET name = 'Олег' WHERE telegram_id = 2;
+                ALTER TABLE bot_interaction_events ADD COLUMN callback_data TEXT;
+                ALTER TABLE bot_interaction_events ADD COLUMN response_time_ms INTEGER;
+                INSERT INTO user_activity VALUES (2,'2026-12-16',1);
+                INSERT INTO request_metrics VALUES
+                    (10,404,'2026-12-16 08:15:00','general','пример',2,1,1,NULL);
+                INSERT INTO bot_interaction_events VALUES
+                    (2,NULL,'callback','2026-12-16 08:15:00','clarify_search:general',2100);
+            """)
+        report = await load_report(self.path, days=1, as_of=datetime(2026, 12, 16, 9))
+        rows = {r["id"]: r for r in report["rows"]}
+        self.assertNotIn(6, rows)
+        self.assertTrue(rows[10]["restored"])
+        self.assertEqual(rows[10]["user_name"], "Олег")
+        self.assertEqual(rows[2]["user_name"], "Анна")
+        self.assertEqual(rows[7]["user_name"], "Анна")
+        self.assertEqual(report["summary"]["askers"], 2)
+
     async def test_empty_day_and_rolling_window(self):
         report = await load_report(self.path, days=1, as_of=datetime(2026,12,15,12))
         s = report["summary"]

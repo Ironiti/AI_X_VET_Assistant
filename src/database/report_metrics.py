@@ -170,6 +170,23 @@ def _requests(daily, rows):
                             min=min(times, default=None), max=max(times, default=None), buckets=buckets))
 
 
+def _attach_author_names(con, rows):
+    """Resolve the final author, including recovered callbacks, in this snapshot."""
+    if not rows or "name" not in {r[1] for r in con.execute("PRAGMA table_info(users)")}:
+        return
+    authors = list({row["user_id"] for row in rows})
+    names = {}
+    for offset in range(0, len(authors), 500):
+        batch = authors[offset:offset + 500]
+        placeholders = ",".join("?" for _ in batch)
+        names.update(con.execute(
+            f"SELECT telegram_id, name FROM users WHERE telegram_id IN ({placeholders})",
+            batch,
+        ))
+    for row in rows:
+        row["user_name"] = names.get(row["user_id"])
+
+
 def build_report(con, days, as_of):
     """Use one SQLite read transaction. No schema setup or repairs on a live DB."""
     start, end = _dates(as_of, days)
@@ -177,6 +194,7 @@ def build_report(con, days, as_of):
     dates = _days(start.date(), end.date())
     daily, active = _activity(con, dates)
     rows, unresolved = read_requests(con, start, end)
+    _attach_author_names(con, rows)
     _sessions(con, bounds, daily)
     _links(con, bounds, daily)
     summary = _requests(daily, rows)

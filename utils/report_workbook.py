@@ -14,12 +14,16 @@ _KINDS = {"general": "💬 Общий вопрос", "name_search": "📝 Пои
 _STATUS = {"found": "✅ Успешно", "empty": "✅ Обработано (нет результата)", "off": "Вне специализации",
            "error": "❌ Ошибка", "similar": "Похожие варианты", "unknown": "Статус неизвестен"}
 _MSK = timezone(timedelta(hours=3))
-_PRIVATE = re.compile(
+_CONTACTS = (
     r"(?i)(?:\w+://|www\.|(?:t\.me|vk\.com|max\.ru)/)\S+"
     r"|(?<!\S)[^\s@]*@[^\s@]+"
-    r"|\b(?:user[_ ]?id|telegram[_ ]?id|id|ид|код клиента)\s*[:=№#-]?\s*[\w-]+"
     r"|\+?\d(?:[ \t().\-/]*\d){6,}"
 )
+_ID_LABEL = r"|\b(?:(?:user|telegram|tg|vk)[_ ]?id|id|ид|код клиента)"
+_ID_VALUE = r"\s*[:=№#-]?\s*[\w-]+"
+_PRIVATE = re.compile(_CONTACTS + _ID_LABEL + _ID_VALUE)
+# In a registration name, «Ида» and «Идрис» are not ID labels.
+_NAME_PRIVATE = re.compile(_CONTACTS + _ID_LABEL + r"(?=\b|\d|_)" + _ID_VALUE)
 
 
 def _ratio(count, base):
@@ -305,6 +309,7 @@ class _Report:
             times = [r["seconds"] for r in events if r["seconds"] is not None and r["seconds"] > 0]
             yield dict(request_type=kind, count=len(events), avg_time=_ratio(math.fsum(times), len(times)),
                        successful=sum(r["status"] == "found" for r in events),
+                       off_topic=sum(r["status"] == "off" for r in events),
                        no_answer=sum(r["status"] not in ("found", "off") for r in events))
 
     def menu(self):
@@ -483,8 +488,8 @@ class _Report:
             worksheet.write(row, 2, self._get_retention_status_1d(ret_1d) if cohort else None, formats['cell_data'])
             # Интерпретация
             # Норма (аналогичные продукты РФ): 20–35%
-            if ret_1d > 35:
-                interpretation = '🟢 > 35% — выше нормы (норма: 20–35%)'
+            if ret_1d >= 35:
+                interpretation = '🟢 ≥ 35% — отлично (ориентир: 20–35%)'
             elif ret_1d >= 20:
                 interpretation = '🟢 20–35% — норма (норма: 20–35%)'
             else:
@@ -508,8 +513,8 @@ class _Report:
             worksheet.write(row, 2, self._get_retention_status_7d(ret_7d) if cohort else None, formats['cell_data'])
             # Интерпретация
             # Норма (аналогичные продукты РФ): 10–20%
-            if ret_7d > 20:
-                interpretation = '🟢 > 20% — выше нормы (норма: 10–20%)'
+            if ret_7d >= 20:
+                interpretation = '🟢 ≥ 20% — отлично (ориентир: 10–20%)'
             elif ret_7d >= 10:
                 interpretation = '🟢 10–20% — норма (норма: 10–20%)'
             else:
@@ -532,8 +537,7 @@ class _Report:
             worksheet.write(row, 1, f'{ret_30d:.1f}%' if cohort else None, ret_30d_format)
             worksheet.write(row, 2, self._get_retention_status_30d(ret_30d) if cohort else None, formats['cell_data'])
             # Интерпретация
-            # Для Retention 30 дней норма в текущем списке KPI не задана → не указываем.
-            interpretation = 'Норма для Retention 30 дней не задана (в этом отчёте показываем фактическое значение)'
+            interpretation = f'Вернулись {returned} из {cohort} активных 30 дней назад. Ориентир: 8–15%.'
             worksheet.write(row, 3, interpretation if cohort else None, formats['cell_data'])
             row += 1
 
@@ -1019,18 +1023,19 @@ class _Report:
         perf_data = list(self.performance())
 
         row = 2
-        worksheet.merge_range(row, 0, row, 4,
+        worksheet.merge_range(row, 0, row, 5,
                             'Производительность по типам запросов',
                             formats['section_header'])
         row += 1
 
         if perf_data:
-            headers = ['Тип запроса', 'Количество', 'Среднее время (сек)', 'Успешных', 'Без ответа']
+            headers = ['Тип запроса', 'Количество', 'Среднее время (сек)', 'Успешных', 'Без ответа', 'Вне специализации']
             for col, header in enumerate(headers):
                 worksheet.write(row, col, header, formats['table_header'])
 
             worksheet.set_column('A:A', 25)
             worksheet.set_column('B:E', 18)
+            worksheet.set_column('F:F', 22)
 
             row += 1
             for type_data in perf_data:
@@ -1040,6 +1045,7 @@ class _Report:
                 worksheet.write(row, 2, avg_time, formats['cell_decimal'])
                 worksheet.write(row, 3, type_data.get('successful', 0), formats['cell_number'])
                 worksheet.write(row, 4, type_data.get('no_answer', 0), formats['cell_number'])
+                worksheet.write(row, 5, type_data['off_topic'], formats['cell_number'])
                 row += 1
 
         # Системные метрики
@@ -1217,7 +1223,11 @@ class _Report:
             author = authors.setdefault(uid, len(authors) + 1) if uid is not None else None
             query = _PRIVATE.sub("[скрыто]", " ".join((interaction["query"] or "").split()))
             worksheet.write(row, 0, str(_date(interaction["timestamp"])), formats["datetime"])
-            worksheet.write(row, 1, f"Автор {author}" if author else "Неизвестный", formats["cell_data"])
+            name = " ".join(_NAME_PRIVATE.sub("", interaction.get("user_name") or "").split())
+            if name.isdecimal():
+                name = ""
+            fallback = f"Автор {author}" if author else "Неизвестный"
+            worksheet.write_string(row, 1, name or fallback, formats["cell_data"])
             worksheet.write(row, 2, _KINDS.get(interaction["kind"], "Выбор из списка"), formats["cell_data"])
             worksheet.write_string(row, 3, query, formats["cell_data"])
             worksheet.write(row, 4, interaction["seconds"], formats["cell_decimal"])
@@ -1295,15 +1305,15 @@ class _Report:
         retention_data = [
             ('Retention 1 день', 'Доля пользователей, вернувшихся на следующий день',
              '20–35%',
-             '🔴 < 20% — первый опыт не мотивирует вернуться\n🟢 20–35% — норма\n🟢 >35% — отличный показатель'),
+             '🔴 < 20% — ниже нормы\n🟡 От 20% до 35% — норма\n🟢 ≥ 35% — отлично'),
 
-            ('Retention 7 дней', '% пользователей, обращающихся к системе повторно в течение недели',
+            ('Retention 7 дней', 'Доля пользователей, вернувшихся ровно через 7 дней',
              '10–20%',
-             '🔴 < 10% — низкая ценность для повторного использования\n🟢 10–20% — хороший показатель для эпизодических запросов'),
+             '🔴 < 10% — ниже нормы\n🟡 От 10% до 20% — норма\n🟢 ≥ 20% — отлично'),
 
-            ('Retention 30 дней', 'Долгосрочная востребованность: сколько пользователей возвращаются спустя месяц',
+            ('Retention 30 дней', 'Доля пользователей, вернувшихся ровно через 30 дней',
              '8–15%',
-             '🔴 < 5% — Низкий показатель\n🟢 ≥ 8% — норма'),
+             '🔴 < 8% — ниже нормы\n🟡 От 8% до 15% — норма\n🟢 ≥ 15% — отлично'),
         ]
 
         for metric, meaning, norm, interpretation in retention_data:
