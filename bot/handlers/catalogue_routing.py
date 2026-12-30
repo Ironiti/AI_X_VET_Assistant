@@ -132,6 +132,7 @@ def question_documents(processor, text, top_k):
 
 # These complete requests incorrectly match unrelated catalogue entries by similarity.
 _NO_MATCH_QUERIES = frozenset({
+    "смыв кишки на посев",
     "смыв отделяемого прямой кишки на посев",
     "смыв отделяемого прямой кишки на посев с подтитровкой к антибиотикам",
 })
@@ -140,7 +141,8 @@ _NO_MATCH_QUERIES = frozenset({
 class CatalogueNames:
     @staticmethod
     def is_excluded(text):
-        return _key(text).rstrip(" .!?") in _NO_MATCH_QUERIES
+        # A copied list separator at the end is not part of the request.
+        return _key(text).rstrip(" .!?/") in _NO_MATCH_QUERIES
 
     @staticmethod
     def pure_code(text):

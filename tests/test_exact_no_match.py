@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 HANDLERS = Path(__file__).resolve().parents[1] / "bot" / "handlers"
+ABBREVIATED = "смыв кишки на посев"
 SHORT = "смыв отделяемого прямой кишки на посев"
 LONG = SHORT + " с подтитровкой к антибиотикам"
 
@@ -44,7 +45,8 @@ class ExactNoMatchTests(unittest.IsolatedAsyncioTestCase):
         for entry in ("handle_universal_search", "handle_dialog_message", "handle_name_search", "handle_code_search"):
             if entry not in self.ns:
                 continue
-            for query in (SHORT, LONG, SHORT.upper() + "?", LONG.replace(" ", "   \n") + "."):
+            for query in (ABBREVIATED, SHORT, LONG, SHORT.upper() + "?", LONG.replace(" ", "   \n") + ".",
+                          ABBREVIATED + " /", SHORT + "/", LONG + "/", LONG.upper() + " / ?"):
                 with self.subTest(entry=entry, query=query):
                     self.msg.text = query
                     self.msg.answer.reset_mock()
@@ -67,6 +69,7 @@ class ExactNoMatchTests(unittest.IsolatedAsyncioTestCase):
     def test_not_a_substring_or_keyword_ban(self):
         for text in ("посев", "AN474-М", "AN474-А", "смыв отделяемого прямой кишки",
                      SHORT.replace("прямой кишки", "раны"), SHORT + " у собаки",
+                     ABBREVIATED + "/AN5", LONG + "/другое", "Как отправить " + ABBREVIATED + "?",
                      "Как отправить " + SHORT + "?", LONG + " и другие исследования"):
             with self.subTest(text=text):
                 self.assertFalse(self.names.is_excluded(text))
