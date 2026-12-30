@@ -22,6 +22,12 @@ def extract(filename, names, **namespace):
         node.decorator_list = []
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
     namespace.update(logger=logging.getLogger("routing-test"), asyncio=asyncio, re=re)
+    if filename == "questions.py":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("catalogue_routing", path.with_name("catalogue_routing.py"))
+        routing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(routing)
+        namespace["catalogue_names"] = routing.catalogue_names
     exec(compile(ast.fix_missing_locations(ast.Module(body=[future] + chosen, type_ignores=[])),
                  str(path), "exec"), namespace)
     return namespace

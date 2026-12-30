@@ -908,6 +908,25 @@ async def show_gallery_in_dialog(message: Message, state: FSMContext):
 # ОСНОВНЫЕ ОБРАБОТЧИКИ СООБЩЕНИЙ
 # ============================================================================
 
+async def _answer_no_match(message, state, user_id, text):
+    """Report a known empty search without invoking AI or suggesting other tests."""
+    started = asyncio.get_running_loop().time()
+    await state.update_data(requires_confirmation=False, requires_clarification=False,
+                            query_classification={}, pending_search_query=None)
+    await state.set_state(QuestionStates.waiting_for_search_type)
+    await message.answer("Ничего не найдено")
+    elapsed = asyncio.get_running_loop().time() - started
+    try:
+        await db.add_request_stat(user_id=user_id, request_type="question", request_text=text)
+        await db.add_search_history(user_id=user_id, search_query=text, search_type="text", success=False)
+        await db.log_request_metric(
+            user_id=user_id, request_type="name_search", query_text=text[:500],
+            response_time=elapsed, success=True, has_answer=False, error_message=None,
+        )
+    except Exception as exc:
+        logger.warning("Empty search metrics unavailable: %s", type(exc).__name__)
+
+
 async def _route_dialog_action(message, state, text):
     action = await choose_action(llm, text)
     if action in {"instruction_stoplist", "instruction_blanks"}:
@@ -941,6 +960,9 @@ async def handle_universal_search(message: Message, state: FSMContext):
     # Игнорируем служебные кнопки
     if text in ("🔙 Вернуться в главное меню", "❌ Завершить диалог"):
         return
+
+    if catalogue_names.is_excluded(text):
+        return await _answer_no_match(message, state, user_id, text)
 
     if message.chat.id == user_id and not extract_catalogue_code_query(text):
         if await _route_dialog_action(message, state, text):
@@ -1013,6 +1035,8 @@ async def handle_universal_search(message: Message, state: FSMContext):
 @questions_router.message(QuestionStates.confirming_search_type)
 async def handle_search_confirmation(message: Message, state: FSMContext):
     """Обработчик подтверждения типа поиска (для текстовых команд)"""
+    if catalogue_names.is_excluded(message.text):
+        return await _answer_no_match(message, state, message.from_user.id, message.text.strip())
     await message.answer("Пожалуйста, используйте кнопки выше для выбора действия.")
 
 
@@ -1115,7 +1139,10 @@ async def handle_confirm_search_callback(callback: CallbackQuery, state: FSMCont
     user_id = callback.from_user.id
     data = await state.get_data()
     classification = data.get("query_classification", {})
-    
+    original_query = classification.get("original_query", "")
+    if catalogue_names.is_excluded(original_query):
+        return await _answer_no_match(callback.message, state, user_id, original_query)
+
     if action == "yes":
         # Очищаем флаги классификации перед обработкой
         await state.update_data(
@@ -1124,7 +1151,6 @@ async def handle_confirm_search_callback(callback: CallbackQuery, state: FSMCont
         )
         
         query_type = classification.get("type", "general")
-        original_query = classification.get("original_query", "")
         expanded_query = original_query
 
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -1157,7 +1183,6 @@ async def handle_confirm_search_callback(callback: CallbackQuery, state: FSMCont
         await callback.message.answer("❌ Понятно! Уточните тип поиска:")
         await state.set_state(QuestionStates.clarifying_search)
 
-        original_query = classification.get("original_query", "")
         mock_msg = create_mock_message(callback.message, original_query, from_user=callback.from_user)
         
         await _clarify_with_llm(
@@ -1177,6 +1202,8 @@ async def handle_clarify_search_callback(callback: CallbackQuery, state: FSMCont
     user_id = callback.from_user.id
     data = await state.get_data()
     original_query = data.get("query_classification", {}).get("original_query", "")
+    if catalogue_names.is_excluded(original_query):
+        return await _answer_no_match(callback.message, state, user_id, original_query)
     expanded_query = original_query
 
     # Очищаем флаги классификации перед обработкой
@@ -2072,6 +2099,8 @@ async def handle_cancel_callback(callback: CallbackQuery, state: FSMContext):
 @questions_router.message(QuestionStates.waiting_for_code)
 async def handle_code_search(message: Message, state: FSMContext):
     """Обработчик поиска по коду теста"""
+    if catalogue_names.is_excluded(message.text):
+        return await _answer_no_match(message, state, message.from_user.id, message.text.strip())
     await handle_code_search_with_text(message, state, message.text.strip())
 
 
@@ -2473,6 +2502,8 @@ async def _handle_code_search_internal(
 @questions_router.message(QuestionStates.waiting_for_name)
 async def handle_name_search(message: Message, state: FSMContext):
     """Обработчик поиска по названию"""
+    if catalogue_names.is_excluded(message.text):
+        return await _answer_no_match(message, state, message.from_user.id, message.text.strip())
     await handle_name_search_with_text(message, state, message.text.strip())
 
 

@@ -130,7 +130,18 @@ def question_documents(processor, text, top_k):
     return docs
 
 
+# These complete requests incorrectly match unrelated catalogue entries by similarity.
+_NO_MATCH_QUERIES = frozenset({
+    "смыв отделяемого прямой кишки на посев",
+    "смыв отделяемого прямой кишки на посев с подтитровкой к антибиотикам",
+})
+
+
 class CatalogueNames:
+    @staticmethod
+    def is_excluded(text):
+        return _key(text).rstrip(" .!?") in _NO_MATCH_QUERIES
+
     @staticmethod
     def pure_code(text):
         return bool(_CODE.fullmatch(text.strip()))
